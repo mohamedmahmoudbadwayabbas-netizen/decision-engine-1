@@ -8,6 +8,25 @@ export interface OpenAICompatibleLLMConfig {
   fetchFn?: typeof fetch;
 }
 
+/** Error from the LLM HTTP API; `status` is the HTTP status (e.g. 429 when the quota is exhausted). */
+export class LlmApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly retryAfterSec?: number,
+  ) {
+    super(message);
+    this.name = 'LlmApiError';
+  }
+}
+
+function parseRetryAfter(res: Response, body: string): number | undefined {
+  const header = Number(res.headers?.get?.('retry-after'));
+  if (Number.isFinite(header) && header > 0) return Math.ceil(header);
+  const m = body.match(/retry in ([\d.]+)s/i) ?? body.match(/"retryDelay":\s*"(\d+)s"/);
+  return m ? Math.ceil(Number(m[1])) : undefined;
+}
+
 function stripMarkdownFences(raw: string): string {
   const trimmed = raw.trim();
   const match = trimmed.match(/^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
@@ -55,14 +74,18 @@ export class OpenAICompatibleLLMProvider implements LLMProvider {
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
           ],
+          // deterministic translation: the same business text must give the same model
+          temperature: 0,
           ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
         }),
       });
 
       if (!res.ok) {
         const errText = await res.text();
-        throw new Error(
+        throw new LlmApiError(
+          res.status,
           `LLM API error (${res.status} ${res.statusText}): ${errText}`,
+          parseRetryAfter(res, errText),
         );
       }
 

@@ -21,6 +21,11 @@ export interface Bottleneck {
   slack: number;
   is_soft_violation: boolean;
   key: string;
+  /**
+   * Change in the objective if this constraint is loosened by one unit (set by
+   * refineBottlenecksWithShadowPrices; null when not computed).
+   */
+  shadow_price?: number | null;
 }
 
 /**

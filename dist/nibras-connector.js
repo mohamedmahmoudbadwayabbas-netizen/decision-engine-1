@@ -4,7 +4,7 @@ import { StateSnapshotSchema, applyStateSnapshot } from './adapter.js';
 import { explainRunResults } from './ai-bridge.js';
 import { analyzeBottlenecks } from './analyzer.js';
 import { auditSolution } from './auditor.js';
-import { compileAndSolve } from './compiler.js';
+import { cleanSolveResult, compileAndSolve } from './compiler.js';
 import { generateProposalsFromRun } from './queue.js';
 import { OntologyGraphSchema } from './schema.js';
 export const NibrasProductRowSchema = z.object({
@@ -235,8 +235,10 @@ export async function syncAndSolveNibras(params) {
     const startMs = performance.now();
     const savedSnapshot = await repo.saveSnapshot(tenantId, snapshot);
     const effectiveGraph = applyStateSnapshot(graphRecord.graph_json, snapshot);
-    const solveResult = await compileAndSolve(effectiveGraph);
-    auditSolution(effectiveGraph, solveResult);
+    const rawResult = await compileAndSolve(effectiveGraph);
+    auditSolution(effectiveGraph, rawResult);
+    // remove solver float noise (e.g. -7e-15) before proposals / purchase orders are generated
+    const solveResult = cleanSolveResult(effectiveGraph, rawResult);
     const bottlenecks = analyzeBottlenecks(effectiveGraph, solveResult);
     const runId = randomUUID();
     const proposals = generateProposalsFromRun(tenantId, effectiveGraph, solveResult, bottlenecks, { runId });

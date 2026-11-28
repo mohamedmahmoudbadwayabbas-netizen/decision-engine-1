@@ -4,29 +4,41 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { ZodError, z } from 'zod';
 import { StateSnapshotSchema, applyStateSnapshot } from './adapter.js';
-import { GraphMutationsArraySchema, answerWithFacts, classifyAndTranslateAsk, explainRunResults, translateIntentToMutations, translateOnboardingToGraph, } from './ai-bridge.js';
+import { GraphMutationsArraySchema, answerWithFacts, classifyAndTranslateAsk, explainRunResults, translateIntentToMutations, translateOnboardingToGraphChecked, } from './ai-bridge.js';
 import { analyzeBottlenecks } from './analyzer.js';
 import { auditSolution } from './auditor.js';
-import { compileAndSolve } from './compiler.js';
-import { OpenAICompatibleLLMProvider } from './llm-provider.js';
+import { SolverStatusError, cleanSolveResult, compileAndSolve } from './compiler.js';
+import { LlmApiError, OpenAICompatibleLLMProvider } from './llm-provider.js';
 import { applyMutations } from './mutator.js';
 import { NibrasOperationalConfigSchema, NibrasStoreDataSchema, syncAndSolveNibras, } from './nibras-connector.js';
 import { DecisionStatusSchema, generateProposalsFromRun } from './queue.js';
-import { OntologyGraphSchema } from './schema.js';
+import { IdentifierSchema, OntologyGraphSchema, normalizePeriodBoundArrays, } from './schema.js';
+import { semanticIssues } from './semantics.js';
+import { diagnoseInfeasibility, refineBottlenecksWithShadowPrices } from './sensitivity.js';
 import { simulateWhatIf } from './simulator.js';
 class HttpError extends Error {
     statusCode;
-    constructor(statusCode, message) {
+    extra;
+    constructor(statusCode, message, extra = {}) {
         super(message);
         this.statusCode = statusCode;
+        this.extra = extra;
     }
 }
+/** Free-text display names: trimmed, length-limited, and stripped of markup characters. */
+const DisplayNameSchema = z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .transform((v) => v.replace(/[<>]/g, ''));
 const CreateTenantBodySchema = z.object({
-    id: z.string().min(1).regex(/^\S+$/),
-    name: z.string().min(1),
+    id: IdentifierSchema,
+    name: DisplayNameSchema,
     currency: z.string().min(1).optional(),
     webhook_url: z.string().url().nullable().optional(),
-    graph: OntologyGraphSchema,
+    // accepts per-period bound arrays (e.g. "upper_bound": [10, 0, 5])
+    graph: z.preprocess((raw) => normalizePeriodBoundArrays(raw), OntologyGraphSchema),
 });
 const MutateGraphBodySchema = z.object({
     mutations: GraphMutationsArraySchema.optional(),
@@ -52,7 +64,7 @@ const SyncNibrasBodySchema = z.object({
 const DemoChatOnboardBodySchema = z.object({
     problemDescription: z.string().min(1, 'problemDescription is required'),
     constraintsText: z.string().min(1, 'constraintsText is required'),
-    tenantName: z.string().min(1).optional(),
+    tenantName: DisplayNameSchema.optional(),
     llmApiKey: z.string().optional(),
 });
 const AskTenantBodySchema = z.object({
@@ -74,13 +86,33 @@ async function readJsonBody(req) {
         throw new HttpError(400, 'Invalid JSON request body');
     }
 }
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
     const body = JSON.stringify(payload);
     res.writeHead(statusCode, {
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Length': Buffer.byteLength(body),
+        ...extraHeaders,
     });
     res.end(body);
+}
+const round6 = (v) => Math.round(v * 1e6) / 1e6 || 0;
+/**
+ * Solve → audit the RAW solver values → keep only real bottlenecks (shadow prices from
+ * one-unit relaxations) → clean floating-point noise for display and decisions.
+ */
+async function solveAuditAndRefine(graph) {
+    const raw = await compileAndSolve(graph);
+    auditSolution(graph, raw);
+    const primalBottlenecks = analyzeBottlenecks(graph, raw);
+    const refined = await refineBottlenecksWithShadowPrices(graph, raw, primalBottlenecks);
+    const solveResult = cleanSolveResult(graph, { ...raw, shadow_prices: refined.shadowPrices });
+    const bottlenecks = refined.bottlenecks.map((b) => ({
+        ...b,
+        value: round6(b.value),
+        slack: round6(b.slack),
+        shadow_price: b.shadow_price === null || b.shadow_price === undefined ? null : round6(b.shadow_price),
+    }));
+    return { solveResult, bottlenecks };
 }
 function sendHtml(res, statusCode, html) {
     res.writeHead(statusCode, {
@@ -170,7 +202,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                 if (!activeLlm) {
                     throw new HttpError(503, 'LLM_API_KEY is not configured. Please add your Google AI Studio key to .env or paste it in the UI header.');
                 }
-                const graph = await translateOnboardingToGraph({
+                const { graph, warnings: modelWarnings } = await translateOnboardingToGraphChecked({
                     problemDescription: body.problemDescription,
                     constraintsText: body.constraintsText,
                     tenantName: body.tenantName ?? 'Demo Tenant',
@@ -189,9 +221,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                 });
                 const startMs = performance.now();
                 const savedSnapshot = await repo.saveSnapshot(tenantId, snapshot);
-                const solveResult = await compileAndSolve(created.graph.graph_json);
-                auditSolution(created.graph.graph_json, solveResult);
-                const bottlenecks = analyzeBottlenecks(created.graph.graph_json, solveResult);
+                const { solveResult, bottlenecks } = await solveAuditAndRefine(created.graph.graph_json);
                 const runId = randomUUID();
                 const proposals = generateProposalsFromRun(tenantId, created.graph.graph_json, solveResult, bottlenecks, { runId });
                 const explanation = await explainRunResults(created.graph.graph_json, solveResult, bottlenecks, proposals, activeLlm, 'ar');
@@ -220,7 +250,12 @@ export function createDecisionEngineServer(repo, llm, options) {
                     bottlenecks,
                     proposals: queued,
                     explanation,
-                    audit_passed: true,
+                    // the math audit passed (it throws otherwise); the badge is only green when the
+                    // extracted model also passed the business-sense checks
+                    audit_passed: modelWarnings.length === 0,
+                    math_audit_passed: true,
+                    model_warnings: modelWarnings,
+                    shadow_prices: solveResult.shadow_prices ?? [],
                 });
                 return;
             }
@@ -237,7 +272,18 @@ export function createDecisionEngineServer(repo, llm, options) {
                 if (!activeLlm) {
                     throw new HttpError(503, 'LLM_API_KEY is not configured. Please add your Google AI Studio key to .env or paste it in the UI header.');
                 }
-                const classification = await classifyAndTranslateAsk(active.graph_json, body.question, activeLlm);
+                let classification;
+                try {
+                    classification = await classifyAndTranslateAsk(active.graph_json, body.question, activeLlm);
+                }
+                catch (err) {
+                    if (err instanceof LlmApiError)
+                        throw err;
+                    throw new HttpError(422, 'تعذّر تحويل السؤال إلى تعديل صالح على النموذج. أعد صياغة السؤال مع ذكر المورد أو النشاط والقيمة الجديدة.', {
+                        error_code: 'ASK_TRANSLATION_FAILED',
+                        details: err instanceof ZodError ? err.issues : err instanceof Error ? err.message : String(err),
+                    });
+                }
                 if (classification.mode === 'what_if' && classification.mutations.length > 0) {
                     const whatIf = await simulateWhatIf(active.graph_json, classification.mutations);
                     const answer = await answerWithFacts({
@@ -263,9 +309,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                     });
                     const startMs = performance.now();
                     const savedSnapshot = await repo.saveSnapshot(tenantId, snapshot);
-                    const solveResult = await compileAndSolve(savedGraph.graph_json);
-                    auditSolution(savedGraph.graph_json, solveResult);
-                    const bottlenecks = analyzeBottlenecks(savedGraph.graph_json, solveResult);
+                    const { solveResult, bottlenecks } = await solveAuditAndRefine(savedGraph.graph_json);
                     const runId = randomUUID();
                     const proposals = generateProposalsFromRun(tenantId, savedGraph.graph_json, solveResult, bottlenecks, { runId });
                     const durationMs = performance.now() - startMs;
@@ -294,6 +338,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                         graph_version: savedGraph.version,
                         graph: savedGraph.graph_json,
                         run,
+                        resource_trajectory: solveResult.resource_trajectory,
                         bottlenecks,
                         proposals: queued,
                     });
@@ -337,7 +382,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                     currency: body.currency,
                     webhook_url: body.webhook_url ?? null,
                 }, body.graph);
-                sendJson(res, 201, created);
+                sendJson(res, 201, { ...created, model_warnings: semanticIssues(created.graph.graph_json) });
                 return;
             }
             // GET /api/tenants/:tenantId/graph
@@ -408,9 +453,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                 const startMs = performance.now();
                 const savedSnapshot = await repo.saveSnapshot(tenantId, snapshot);
                 const effectiveGraph = applyStateSnapshot(active.graph_json, snapshot);
-                const solveResult = await compileAndSolve(effectiveGraph);
-                auditSolution(effectiveGraph, solveResult);
-                const bottlenecks = analyzeBottlenecks(effectiveGraph, solveResult);
+                const { solveResult, bottlenecks } = await solveAuditAndRefine(effectiveGraph);
                 const runId = randomUUID();
                 const proposals = generateProposalsFromRun(tenantId, effectiveGraph, solveResult, bottlenecks, { runId });
                 const explanation = await explainRunResults(effectiveGraph, solveResult, bottlenecks, proposals, llm);
@@ -434,6 +477,7 @@ export function createDecisionEngineServer(repo, llm, options) {
                     run,
                     resource_trajectory: solveResult.resource_trajectory,
                     bottlenecks,
+                    shadow_prices: solveResult.shadow_prices ?? [],
                     proposals: queued,
                     explanation,
                 });
@@ -538,7 +582,46 @@ export function createDecisionEngineServer(repo, llm, options) {
         }
         catch (err) {
             if (err instanceof HttpError) {
-                sendJson(res, err.statusCode, { error: err.message });
+                sendJson(res, err.statusCode, { error: err.message, ...err.extra });
+                return;
+            }
+            if (err instanceof SolverStatusError) {
+                if (err.status === 'infeasible') {
+                    const conflicts = await diagnoseInfeasibility(err.graph);
+                    sendJson(res, 422, {
+                        error: conflicts.length > 0
+                            ? `النموذج غير قابل للحل: توجد قيود متعارضة. ${conflicts[0].message_ar}`
+                            : 'النموذج غير قابل للحل: توجد قيود متعارضة لا يمكن تحقيقها معاً.',
+                        error_code: 'INFEASIBLE',
+                        solver_status: err.status,
+                        conflicts,
+                        graph: err.graph,
+                    });
+                    return;
+                }
+                sendJson(res, 422, {
+                    error: `تعذّر الوصول إلى حل أمثل (حالة الحلّال: ${err.status}).`,
+                    error_code: 'SOLVER_NOT_OPTIMAL',
+                    solver_status: err.status,
+                });
+                return;
+            }
+            if (err instanceof LlmApiError) {
+                console.error('[llm]', err.message);
+                if (err.status === 429) {
+                    const retryAfter = err.retryAfterSec ?? 30;
+                    sendJson(res, 503, {
+                        error: `خدمة نموذج اللغة مشغولة حالياً (تم بلوغ حد الاستخدام). حاول مرة أخرى بعد ${retryAfter} ثانية.`,
+                        error_code: 'LLM_RATE_LIMITED',
+                        retry_after_seconds: retryAfter,
+                    }, { 'Retry-After': String(retryAfter) });
+                    return;
+                }
+                sendJson(res, 502, {
+                    error: 'تعذّر الاتصال بخدمة نموذج اللغة. حاول مرة أخرى لاحقاً.',
+                    error_code: 'LLM_ERROR',
+                    llm_status: err.status,
+                });
                 return;
             }
             if (err instanceof ZodError) {

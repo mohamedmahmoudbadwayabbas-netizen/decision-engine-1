@@ -2,9 +2,48 @@ import { Model, sum } from '@bubblyworld/highs-ts';
 import {
   OntologyGraphSchema,
   normalizeOntologyGraph,
+  periodLowerBound,
+  periodUpperBound,
   type OntologyGraph,
   type OntologyGraphInput,
 } from './schema.js';
+
+/** Thrown when HiGHS does not return an optimal solution; carries the validated graph for diagnosis. */
+export class SolverStatusError extends Error {
+  constructor(
+    public readonly status: string,
+    public readonly graph: OntologyGraph,
+  ) {
+    super(`MILP solver did not reach optimality: status=${status}`);
+    this.name = 'SolverStatusError';
+  }
+}
+
+/** Constraint kinds that can be relaxed for sensitivity analysis (shadow prices). */
+export type RelaxableKind =
+  | 'resource_min'
+  | 'resource_max'
+  | 'coupling_leq'
+  | 'coupling_geq'
+  | 'coupling_eq';
+
+export interface CompileOptions {
+  /**
+   * Loosens exactly one constraint row (kind, id, period) by `amount` units.
+   * Used to measure the marginal value (shadow price) of a binding constraint.
+   */
+  relax?: { kind: RelaxableKind; id: string; period: number; amount: number };
+}
+
+export interface ShadowPrice {
+  kind: RelaxableKind;
+  id: string;
+  period: number;
+  value: number;
+  bound: number;
+  /** Change in the objective when this constraint is loosened by one unit. */
+  shadow_price: number | null;
+}
 
 export interface CouplingSlack {
   pos: number[];
@@ -33,6 +72,8 @@ export interface SolveResult {
     resource_max: Record<string, number[]>;
     coupling: Record<string, CouplingSlack>;
   };
+  /** Filled by refineBottlenecksWithShadowPrices (sensitivity.ts) after audit. */
+  shadow_prices?: ShadowPrice[];
 }
 
 type VarRef = ReturnType<Model['numVar']>;
@@ -48,10 +89,16 @@ function combineSum(terms: LinExpr[]): LinExpr | null {
  * Compiles an OntologyGraph into a deterministic MILP using @bubblyworld/highs-ts
  * and solves it to optimality.
  */
-export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<SolveResult> {
+export async function compileAndSolve(
+  graphInput: OntologyGraphInput,
+  options: CompileOptions = {},
+): Promise<SolveResult> {
   const graph: OntologyGraph = OntologyGraphSchema.parse(normalizeOntologyGraph(graphInput));
   const periods = graph.horizon.periods;
   const model = new Model();
+  const relax = options.relax;
+  const relaxBy = (kind: RelaxableKind, id: string, t: number): number =>
+    relax && relax.kind === kind && relax.id === id && relax.period === t ? relax.amount : 0;
 
   const activityVars: Record<string, VarRef[]> = {};
   const indicatorVars: Record<string, VarRef[]> = {};
@@ -72,19 +119,21 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
 
     for (let t = 0; t < periods; t++) {
       const varName = `act_${act.id}_${t}`;
+      const lb = periodLowerBound(act, t);
+      const ub = periodUpperBound(act, t);
       let x: VarRef;
       if (act.var_type === 'binary') {
         x = model.boolVar(varName);
-        if (act.lower_bound > 0) {
-          model.addConstraint(x.geq(act.lower_bound), `act_lb_${act.id}_${t}`);
+        if (lb > 0) {
+          model.addConstraint(x.geq(lb), `act_lb_${act.id}_${t}`);
         }
-        if (act.upper_bound < 1) {
-          model.addConstraint(x.leq(act.upper_bound), `act_ub_${act.id}_${t}`);
+        if (ub < 1) {
+          model.addConstraint(x.leq(ub), `act_ub_${act.id}_${t}`);
         }
       } else if (act.var_type === 'integer') {
-        x = model.intVar(act.lower_bound, act.upper_bound, varName);
+        x = model.intVar(lb, ub, varName);
       } else {
-        x = model.numVar(act.lower_bound, act.upper_bound, varName);
+        x = model.numVar(lb, ub, varName);
       }
 
       activityVars[act.id].push(x);
@@ -101,7 +150,7 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
         const y = model.boolVar(`ind_${act.id}_${t}`);
         indicatorVars[act.id].push(y);
         model.addConstraint(
-          x.minus(y.times(act.upper_bound)).leq(0),
+          x.minus(y.times(Math.max(ub, 0))).leq(0),
           `batch_max_${act.id}_${t}`,
         );
         model.addConstraint(
@@ -154,7 +203,13 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
         model.addConstraint(lhs.eq(0), `bal_${res.id}_${t}`);
       }
 
+      if (res.holding_cost !== undefined && res.holding_cost > 0 && res.type === 'accumulating') {
+        // storage cost on the balance carried at the end of period t
+        objTerms.push(rVar.times(-res.holding_cost));
+      }
+
       if (res.min_bound !== undefined) {
+        const minBound = res.min_bound - relaxBy('resource_min', res.id, t);
         if (res.soft_penalty !== undefined) {
           const slackMin = model.numVar(
             0,
@@ -163,16 +218,17 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
           );
           resMinSlackVars[res.id].push(slackMin);
           model.addConstraint(
-            rVar.plus(slackMin).geq(res.min_bound),
+            rVar.plus(slackMin).geq(minBound),
             `res_min_${res.id}_${t}`,
           );
           objTerms.push(slackMin.times(-res.soft_penalty));
         } else {
-          model.addConstraint(rVar.geq(res.min_bound), `res_min_${res.id}_${t}`);
+          model.addConstraint(rVar.geq(minBound), `res_min_${res.id}_${t}`);
         }
       }
 
       if (res.max_bound !== undefined) {
+        const maxBound = res.max_bound + relaxBy('resource_max', res.id, t);
         if (res.soft_penalty !== undefined) {
           const slackMax = model.numVar(
             0,
@@ -181,12 +237,12 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
           );
           resMaxSlackVars[res.id].push(slackMax);
           model.addConstraint(
-            rVar.minus(slackMax).leq(res.max_bound),
+            rVar.minus(slackMax).leq(maxBound),
             `res_max_${res.id}_${t}`,
           );
           objTerms.push(slackMax.times(-res.soft_penalty));
         } else {
-          model.addConstraint(rVar.leq(res.max_bound), `res_max_${res.id}_${t}`);
+          model.addConstraint(rVar.leq(maxBound), `res_max_${res.id}_${t}`);
         }
       }
 
@@ -228,18 +284,24 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
       if (!lhsExpr) {
         lhsExpr = activityVars[graph.activities[0].id][0].times(0);
       }
+      const rhs =
+        cc.operator === 'leq'
+          ? cc.rhs + relaxBy('coupling_leq', cc.id, t)
+          : cc.operator === 'geq'
+            ? cc.rhs - relaxBy('coupling_geq', cc.id, t)
+            : cc.rhs + relaxBy('coupling_eq', cc.id, t);
 
       if (cc.soft_penalty !== undefined) {
         const slackUb = cc.max_slack ?? Infinity;
         if (cc.operator === 'leq') {
           const slack = model.numVar(0, slackUb, `slack_cc_neg_${cc.id}_${t}`);
           couplingNegSlackVars[cc.id].push(slack);
-          model.addConstraint(lhsExpr.minus(slack).leq(cc.rhs), `cc_${cc.id}_${t}`);
+          model.addConstraint(lhsExpr.minus(slack).leq(rhs), `cc_${cc.id}_${t}`);
           objTerms.push(slack.times(-cc.soft_penalty));
         } else if (cc.operator === 'geq') {
           const slack = model.numVar(0, slackUb, `slack_cc_pos_${cc.id}_${t}`);
           couplingPosSlackVars[cc.id].push(slack);
-          model.addConstraint(lhsExpr.plus(slack).geq(cc.rhs), `cc_${cc.id}_${t}`);
+          model.addConstraint(lhsExpr.plus(slack).geq(rhs), `cc_${cc.id}_${t}`);
           objTerms.push(slack.times(-cc.soft_penalty));
         } else {
           const slackPos = model.numVar(0, slackUb, `slack_cc_pos_${cc.id}_${t}`);
@@ -247,7 +309,7 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
           couplingPosSlackVars[cc.id].push(slackPos);
           couplingNegSlackVars[cc.id].push(slackNeg);
           model.addConstraint(
-            lhsExpr.plus(slackPos).minus(slackNeg).eq(cc.rhs),
+            lhsExpr.plus(slackPos).minus(slackNeg).eq(rhs),
             `cc_${cc.id}_${t}`,
           );
           objTerms.push(slackPos.times(-cc.soft_penalty));
@@ -255,11 +317,11 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
         }
       } else {
         if (cc.operator === 'leq') {
-          model.addConstraint(lhsExpr.leq(cc.rhs), `cc_${cc.id}_${t}`);
+          model.addConstraint(lhsExpr.leq(rhs), `cc_${cc.id}_${t}`);
         } else if (cc.operator === 'geq') {
-          model.addConstraint(lhsExpr.geq(cc.rhs), `cc_${cc.id}_${t}`);
+          model.addConstraint(lhsExpr.geq(rhs), `cc_${cc.id}_${t}`);
         } else {
-          model.addConstraint(lhsExpr.eq(cc.rhs), `cc_${cc.id}_${t}`);
+          model.addConstraint(lhsExpr.eq(rhs), `cc_${cc.id}_${t}`);
         }
       }
     }
@@ -272,7 +334,7 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
 
   const solution = await model.solve();
   if (solution.status !== 'optimal') {
-    throw new Error(`MILP solver did not reach optimality: status=${solution.status}`);
+    throw new SolverStatusError(solution.status, graph);
   }
 
   // 5. Extract solution values
@@ -315,8 +377,9 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
   const resource_trajectory: ResourceTrajectoryEntry[] = graph.resources.map((res) => {
     const balances = resources[res.id] ?? [];
     const maxBound = res.max_bound;
+    // Utilization only makes sense for capacities; for stocks (accumulating) balance/max is idle stock.
     const utilizationPct =
-      maxBound !== undefined && maxBound > 0
+      res.type === 'instantaneous_capacity' && maxBound !== undefined && maxBound > 0
         ? balances.map((val) => Math.round((val / maxBound) * 10000) / 100)
         : undefined;
     return {
@@ -342,5 +405,72 @@ export async function compileAndSolve(graphInput: OntologyGraphInput): Promise<S
       resource_max,
       coupling,
     },
+  };
+}
+
+const round6 = (v: number): number => {
+  if (!Number.isFinite(v)) return v;
+  const r = Math.round(v * 1e6) / 1e6;
+  return Object.is(r, -0) || Math.abs(r) < 1e-9 ? 0 : r;
+};
+
+/**
+ * Removes solver floating-point noise (e.g. 7000.000000000002, -7.5e-15) from a solve result
+ * before it is shown to users or turned into decisions. Run it AFTER auditSolution, which must
+ * check the raw solver values. Integer/binary activities are rounded to whole numbers and every
+ * activity is clamped to its (per-period) bounds.
+ */
+export function cleanSolveResult(graphInput: OntologyGraphInput, result: SolveResult): SolveResult {
+  const graph: OntologyGraph = OntologyGraphSchema.parse(normalizeOntologyGraph(graphInput));
+  const activities: Record<string, number[]> = {};
+  for (const act of graph.activities) {
+    const series = result.activities[act.id] ?? [];
+    activities[act.id] = series.map((v, t) => {
+      let x = act.var_type === 'continuous' ? round6(v) : Math.round(v);
+      x = Math.min(Math.max(x, periodLowerBound(act, t)), periodUpperBound(act, t));
+      return Object.is(x, -0) ? 0 : x;
+    });
+  }
+  const mapSeries = (rec: Record<string, number[]>, nonNeg = false) =>
+    Object.fromEntries(
+      Object.entries(rec).map(([k, vals]) => [k, vals.map((v) => (nonNeg ? Math.max(0, round6(v)) : round6(v)))]),
+    );
+  const resources = mapSeries(result.resources);
+  const coupling: Record<string, CouplingSlack> = {};
+  for (const [k, v] of Object.entries(result.slacks.coupling)) {
+    coupling[k] = { pos: v.pos.map((x) => Math.max(0, round6(x))), neg: v.neg.map((x) => Math.max(0, round6(x))) };
+  }
+  const resource_trajectory = result.resource_trajectory.map((entry) => ({
+    ...entry,
+    balances: resources[entry.resource_id] ?? entry.balances.map(round6),
+    ...(entry.utilization_pct
+      ? { utilization_pct: entry.utilization_pct.map((u) => (u === null ? null : Math.round(u * 100) / 100)) }
+      : {}),
+    ...(entry.soft_min_slacks ? { soft_min_slacks: entry.soft_min_slacks.map((x) => Math.max(0, round6(x))) } : {}),
+    ...(entry.soft_max_slacks ? { soft_max_slacks: entry.soft_max_slacks.map((x) => Math.max(0, round6(x))) } : {}),
+  }));
+  return {
+    ...result,
+    objective_value: round6(result.objective_value),
+    activities,
+    activity_indicators: Object.fromEntries(
+      Object.entries(result.activity_indicators).map(([k, vals]) => [k, vals.map((v) => Math.round(v))]),
+    ),
+    resources,
+    resource_trajectory,
+    slacks: {
+      resource_min: mapSeries(result.slacks.resource_min, true),
+      resource_max: mapSeries(result.slacks.resource_max, true),
+      coupling,
+    },
+    ...(result.shadow_prices
+      ? {
+          shadow_prices: result.shadow_prices.map((sp) => ({
+            ...sp,
+            value: round6(sp.value),
+            shadow_price: sp.shadow_price === null ? null : round6(sp.shadow_price),
+          })),
+        }
+      : {}),
   };
 }

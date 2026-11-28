@@ -2,6 +2,8 @@ import type { SolveResult } from './compiler.js';
 import {
   OntologyGraphSchema,
   normalizeOntologyGraph,
+  periodLowerBound,
+  periodUpperBound,
   type OntologyGraph,
   type OntologyGraphInput,
 } from './schema.js';
@@ -43,9 +45,11 @@ export function auditSolution(
         throw new Error(`Audit failed: activity "${act.id}" at t=${t} is not finite (${x})`);
       }
 
-      if (x < act.lower_bound - tolerance || x > act.upper_bound + tolerance) {
+      const lb = periodLowerBound(act, t);
+      const ub = periodUpperBound(act, t);
+      if (x < lb - tolerance || x > ub + tolerance) {
         throw new Error(
-          `Audit failed: activity "${act.id}" at t=${t} value ${x} violates bounds [${act.lower_bound}, ${act.upper_bound}]`,
+          `Audit failed: activity "${act.id}" at t=${t} value ${x} violates bounds [${lb}, ${ub}]`,
         );
       }
 
@@ -81,9 +85,9 @@ export function auditSolution(
             `Audit failed: indicator for "${act.id}" at t=${t} value ${y} is not binary`,
           );
         }
-        if (x > act.upper_bound * y + tolerance) {
+        if (x > Math.max(ub, 0) * y + tolerance) {
           throw new Error(
-            `Audit failed: batch upper link violated for "${act.id}" at t=${t}: x=${x} > ${act.upper_bound} * y=${y}`,
+            `Audit failed: batch upper link violated for "${act.id}" at t=${t}: x=${x} > ${ub} * y=${y}`,
           );
         }
         if (x < act.min_batch_if_active * y - tolerance) {
@@ -138,6 +142,10 @@ export function auditSolution(
       }
 
       prevRes = expectedRes;
+
+      if (res.holding_cost !== undefined && res.type === 'accumulating') {
+        expectedObjective -= res.holding_cost * expectedRes;
+      }
 
       if (res.min_bound !== undefined) {
         if (res.soft_penalty !== undefined) {

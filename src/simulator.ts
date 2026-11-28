@@ -1,6 +1,6 @@
 import { analyzeBottlenecks, type Bottleneck } from './analyzer.js';
 import { auditSolution } from './auditor.js';
-import { compileAndSolve, type SolveResult } from './compiler.js';
+import { cleanSolveResult, compileAndSolve, type SolveResult } from './compiler.js';
 import { applyMutations, type GraphMutation } from './mutator.js';
 import {
   OntologyGraphSchema,
@@ -34,16 +34,20 @@ export async function simulateWhatIf(
   const baselineGraph = OntologyGraphSchema.parse(structuredClone(baseGraph));
   const scenarioGraph = applyMutations(structuredClone(baselineGraph), mutations);
 
-  const baselineSolution = await compileAndSolve(baselineGraph);
-  auditSolution(baselineGraph, baselineSolution);
+  const rawBaseline = await compileAndSolve(baselineGraph);
+  auditSolution(baselineGraph, rawBaseline);
+  const baselineSolution = cleanSolveResult(baselineGraph, rawBaseline);
   const baselineBottlenecks = analyzeBottlenecks(baselineGraph, baselineSolution);
 
-  const scenarioSolution = await compileAndSolve(scenarioGraph);
-  auditSolution(scenarioGraph, scenarioSolution);
+  const rawScenario = await compileAndSolve(scenarioGraph);
+  auditSolution(scenarioGraph, rawScenario);
+  const scenarioSolution = cleanSolveResult(scenarioGraph, rawScenario);
   const scenarioBottlenecks = analyzeBottlenecks(scenarioGraph, scenarioSolution);
 
-  const objectiveDelta =
-    scenarioSolution.objective_value - baselineSolution.objective_value;
+  const round6 = (v: number) => Math.round(v * 1e6) / 1e6 || 0;
+  const objectiveDelta = round6(
+    scenarioSolution.objective_value - baselineSolution.objective_value,
+  );
 
   const periods = baselineGraph.horizon.periods;
   const allActivityIds = new Set<string>([
@@ -57,7 +61,7 @@ export async function simulateWhatIf(
     const scenSeries = scenarioSolution.activities[actId] ?? new Array<number>(periods).fill(0);
     activityDeltas[actId] = Array.from(
       { length: periods },
-      (_, t) => (scenSeries[t] ?? 0) - (baseSeries[t] ?? 0),
+      (_, t) => round6((scenSeries[t] ?? 0) - (baseSeries[t] ?? 0)),
     );
   }
 

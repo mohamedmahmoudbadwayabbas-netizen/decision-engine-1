@@ -4,7 +4,7 @@ import { StateSnapshotSchema, applyStateSnapshot, type StateSnapshot } from './a
 import { explainRunResults, type LLMProvider } from './ai-bridge.js';
 import { analyzeBottlenecks, type Bottleneck } from './analyzer.js';
 import { auditSolution } from './auditor.js';
-import { compileAndSolve } from './compiler.js';
+import { cleanSolveResult, compileAndSolve } from './compiler.js';
 import { generateProposalsFromRun, type DecisionItem } from './queue.js';
 import type {
   DecisionEngineRepository,
@@ -331,8 +331,10 @@ export async function syncAndSolveNibras(
   const startMs = performance.now();
   const savedSnapshot = await repo.saveSnapshot(tenantId, snapshot);
   const effectiveGraph = applyStateSnapshot(graphRecord.graph_json, snapshot);
-  const solveResult = await compileAndSolve(effectiveGraph);
-  auditSolution(effectiveGraph, solveResult);
+  const rawResult = await compileAndSolve(effectiveGraph);
+  auditSolution(effectiveGraph, rawResult);
+  // remove solver float noise (e.g. -7e-15) before proposals / purchase orders are generated
+  const solveResult = cleanSolveResult(effectiveGraph, rawResult);
   const bottlenecks = analyzeBottlenecks(effectiveGraph, solveResult);
 
   const runId = randomUUID();

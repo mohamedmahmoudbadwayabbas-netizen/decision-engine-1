@@ -1,6 +1,6 @@
 import { analyzeBottlenecks } from './analyzer.js';
 import { auditSolution } from './auditor.js';
-import { compileAndSolve } from './compiler.js';
+import { cleanSolveResult, compileAndSolve } from './compiler.js';
 import { applyMutations } from './mutator.js';
 import { OntologyGraphSchema, } from './schema.js';
 /**
@@ -10,13 +10,16 @@ import { OntologyGraphSchema, } from './schema.js';
 export async function simulateWhatIf(baseGraph, mutations) {
     const baselineGraph = OntologyGraphSchema.parse(structuredClone(baseGraph));
     const scenarioGraph = applyMutations(structuredClone(baselineGraph), mutations);
-    const baselineSolution = await compileAndSolve(baselineGraph);
-    auditSolution(baselineGraph, baselineSolution);
+    const rawBaseline = await compileAndSolve(baselineGraph);
+    auditSolution(baselineGraph, rawBaseline);
+    const baselineSolution = cleanSolveResult(baselineGraph, rawBaseline);
     const baselineBottlenecks = analyzeBottlenecks(baselineGraph, baselineSolution);
-    const scenarioSolution = await compileAndSolve(scenarioGraph);
-    auditSolution(scenarioGraph, scenarioSolution);
+    const rawScenario = await compileAndSolve(scenarioGraph);
+    auditSolution(scenarioGraph, rawScenario);
+    const scenarioSolution = cleanSolveResult(scenarioGraph, rawScenario);
     const scenarioBottlenecks = analyzeBottlenecks(scenarioGraph, scenarioSolution);
-    const objectiveDelta = scenarioSolution.objective_value - baselineSolution.objective_value;
+    const round6 = (v) => Math.round(v * 1e6) / 1e6 || 0;
+    const objectiveDelta = round6(scenarioSolution.objective_value - baselineSolution.objective_value);
     const periods = baselineGraph.horizon.periods;
     const allActivityIds = new Set([
         ...Object.keys(baselineSolution.activities),
@@ -26,7 +29,7 @@ export async function simulateWhatIf(baseGraph, mutations) {
     for (const actId of allActivityIds) {
         const baseSeries = baselineSolution.activities[actId] ?? new Array(periods).fill(0);
         const scenSeries = scenarioSolution.activities[actId] ?? new Array(periods).fill(0);
-        activityDeltas[actId] = Array.from({ length: periods }, (_, t) => (scenSeries[t] ?? 0) - (baseSeries[t] ?? 0));
+        activityDeltas[actId] = Array.from({ length: periods }, (_, t) => round6((scenSeries[t] ?? 0) - (baseSeries[t] ?? 0)));
     }
     const baselineKeys = new Set(baselineBottlenecks.map((b) => b.key));
     const scenarioKeys = new Set(scenarioBottlenecks.map((b) => b.key));

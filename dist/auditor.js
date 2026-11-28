@@ -1,4 +1,4 @@
-import { OntologyGraphSchema, normalizeOntologyGraph, } from './schema.js';
+import { OntologyGraphSchema, normalizeOntologyGraph, periodLowerBound, periodUpperBound, } from './schema.js';
 /**
  * Independent pure-arithmetic Post-Solve Auditor.
  * Does NOT import @bubblyworld/highs-ts.
@@ -25,8 +25,10 @@ export function auditSolution(graphInput, result, tolerance = 1e-6) {
             if (!Number.isFinite(x)) {
                 throw new Error(`Audit failed: activity "${act.id}" at t=${t} is not finite (${x})`);
             }
-            if (x < act.lower_bound - tolerance || x > act.upper_bound + tolerance) {
-                throw new Error(`Audit failed: activity "${act.id}" at t=${t} value ${x} violates bounds [${act.lower_bound}, ${act.upper_bound}]`);
+            const lb = periodLowerBound(act, t);
+            const ub = periodUpperBound(act, t);
+            if (x < lb - tolerance || x > ub + tolerance) {
+                throw new Error(`Audit failed: activity "${act.id}" at t=${t} value ${x} violates bounds [${lb}, ${ub}]`);
             }
             if (act.excluded_periods?.includes(t) && Math.abs(x) > tolerance) {
                 throw new Error(`Audit failed: activity "${act.id}" is excluded at t=${t} but has value ${x}`);
@@ -48,8 +50,8 @@ export function auditSolution(graphInput, result, tolerance = 1e-6) {
                 if (Math.abs(y - Math.round(y)) > tolerance) {
                     throw new Error(`Audit failed: indicator for "${act.id}" at t=${t} value ${y} is not binary`);
                 }
-                if (x > act.upper_bound * y + tolerance) {
-                    throw new Error(`Audit failed: batch upper link violated for "${act.id}" at t=${t}: x=${x} > ${act.upper_bound} * y=${y}`);
+                if (x > Math.max(ub, 0) * y + tolerance) {
+                    throw new Error(`Audit failed: batch upper link violated for "${act.id}" at t=${t}: x=${x} > ${ub} * y=${y}`);
                 }
                 if (x < act.min_batch_if_active * y - tolerance) {
                     throw new Error(`Audit failed: batch lower link violated for "${act.id}" at t=${t}: x=${x} < ${act.min_batch_if_active} * y=${y}`);
@@ -86,6 +88,9 @@ export function auditSolution(graphInput, result, tolerance = 1e-6) {
                 throw new Error(`Audit failed: resource "${res.id}" balance mismatch at t=${t}: reported=${reportedRes}, expected=${expectedRes}`);
             }
             prevRes = expectedRes;
+            if (res.holding_cost !== undefined && res.type === 'accumulating') {
+                expectedObjective -= res.holding_cost * expectedRes;
+            }
             if (res.min_bound !== undefined) {
                 if (res.soft_penalty !== undefined) {
                     const sMin = result.slacks.resource_min[res.id]?.[t];

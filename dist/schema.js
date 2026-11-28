@@ -1,8 +1,12 @@
 import { z } from 'zod';
-const IdentifierSchema = z
+export const IdentifierSchema = z
     .string()
     .min(1, 'Identifier must be non-empty')
-    .regex(/^\S+$/, 'Identifier must not contain whitespace');
+    .max(128, 'Identifier must be at most 128 characters')
+    .regex(/^\S+$/, 'Identifier must not contain whitespace')
+    // Ids are rendered in dashboards and embedded in decision ids / webhooks:
+    // restrict them to a safe charset so markup or quotes can never be injected.
+    .regex(/^[A-Za-z0-9_.-]+$/, "Identifier may only contain letters, digits, '_', '-' and '.'");
 export const HorizonSchema = z.object({
     periods: z.number().int().min(1, 'Horizon must have at least 1 period'),
     unit: z.string().min(1).optional(),
@@ -19,8 +23,16 @@ export const ResourceSchema = z
     hard_max_bound: z.number().finite().optional(),
     soft_penalty: z.number().finite().positive('soft_penalty must be > 0 when defined').optional(),
     max_slack: z.number().finite().nonnegative('max_slack must be >= 0 when defined').optional(),
+    /** Cost per unit of balance left at the end of each period (storage / cooling). Accumulating resources only. */
+    holding_cost: z.number().finite().nonnegative('holding_cost must be >= 0 when defined').optional(),
 })
     .superRefine((res, ctx) => {
+    if (res.holding_cost !== undefined && res.type !== 'accumulating') {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Resource "${res.id}" has holding_cost but is not "accumulating"`,
+        });
+    }
     if (res.min_bound !== undefined &&
         res.max_bound !== undefined &&
         res.min_bound > res.max_bound) {
@@ -53,9 +65,29 @@ export const ActivitySchema = z
     min_batch_if_active: z.number().finite().min(0).default(0),
     objective_coeff: z.number().finite().default(0),
     excluded_periods: z.array(z.number().int().min(0)).optional(),
+    /** Optional per-period bounds (length = horizon.periods); override lower_bound / upper_bound for that period. */
+    period_lower_bounds: z.array(z.number().finite()).optional(),
+    period_upper_bounds: z.array(z.number().finite()).optional(),
     resource_impacts: z.array(ResourceImpactSchema).default([]),
 })
     .superRefine((act, ctx) => {
+    const n = Math.max(act.period_lower_bounds?.length ?? 0, act.period_upper_bounds?.length ?? 0);
+    for (let t = 0; t < n; t++) {
+        const lb = act.period_lower_bounds?.[t] ?? act.lower_bound;
+        const ub = act.period_upper_bounds?.[t] ?? act.upper_bound;
+        if (lb > ub) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `Activity "${act.id}" has lower bound (${lb}) > upper bound (${ub}) in period ${t}`,
+            });
+        }
+        if (act.var_type === 'binary' && (lb < 0 || ub > 1)) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `Binary activity "${act.id}" must have bounds within [0, 1] in period ${t}`,
+            });
+        }
+    }
     if (act.lower_bound > act.upper_bound) {
         ctx.addIssue({
             code: z.ZodIssueCode.custom,
@@ -116,6 +148,15 @@ export const OntologyGraphSchema = z
             });
         }
         activityIds.add(act.id);
+        for (const key of ['period_lower_bounds', 'period_upper_bounds']) {
+            const arr = act[key];
+            if (arr !== undefined && arr.length !== graph.horizon.periods) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: `Activity "${act.id}" ${key} has ${arr.length} entries but horizon has ${graph.horizon.periods} periods`,
+                });
+            }
+        }
         for (const impact of act.resource_impacts) {
             if (!resourceIds.has(impact.resource_id)) {
                 ctx.addIssue({
@@ -144,12 +185,55 @@ export const OntologyGraphSchema = z
         }
     }
 });
+/** Effective lower bound of an activity in period t (per-period override or scalar bound). */
+export function periodLowerBound(act, t) {
+    return act.period_lower_bounds?.[t] ?? act.lower_bound;
+}
+/** Effective upper bound of an activity in period t (per-period override or scalar bound). */
+export function periodUpperBound(act, t) {
+    return act.period_upper_bounds?.[t] ?? act.upper_bound;
+}
 /**
  * Normalizes raw OntologyGraph input before Zod validation:
- * converts negative per_unit values on instantaneous_capacity resources to Math.abs(per_unit)
- * so capacity limits cannot be bypassed by sign inversions.
+ * - per-period bound arrays → scalar bound + period_*_bounds;
+ * - negative per_unit values on instantaneous_capacity resources → Math.abs(per_unit)
+ *   so capacity limits cannot be bypassed by sign inversions.
  */
 export function normalizeOntologyGraph(raw) {
+    return normalizeCapacitySigns(normalizePeriodBoundArrays(raw));
+}
+/**
+ * Accepts `upper_bound` / `lower_bound` given as one number per period (e.g. daily demand [10, 0, 5])
+ * and rewrites them into the canonical scalar bound + `period_upper_bounds` / `period_lower_bounds`.
+ */
+export function normalizePeriodBoundArrays(raw) {
+    if (!raw || typeof raw !== 'object')
+        return raw;
+    const obj = raw;
+    if (!Array.isArray(obj.activities))
+        return raw;
+    const isNumArray = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'number');
+    let changed = false;
+    const activities = obj.activities.map((act) => {
+        if (!act || typeof act !== 'object')
+            return act;
+        const a = act;
+        const next = { ...a };
+        if (isNumArray(a.upper_bound)) {
+            next.period_upper_bounds = a.upper_bound;
+            next.upper_bound = Math.max(...a.upper_bound);
+            changed = true;
+        }
+        if (isNumArray(a.lower_bound)) {
+            next.period_lower_bounds = a.lower_bound;
+            next.lower_bound = Math.min(...a.lower_bound);
+            changed = true;
+        }
+        return next;
+    });
+    return changed ? { ...obj, activities } : raw;
+}
+function normalizeCapacitySigns(raw) {
     if (!raw || typeof raw !== 'object')
         return raw;
     const obj = raw;

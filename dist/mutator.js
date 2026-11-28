@@ -115,6 +115,42 @@ export function removeNode(graph, kind, id) {
     });
 }
 /**
+ * Pins one activity in one period to an exact value (lower = upper = value for that period only),
+ * leaving every other period untouched. Used for "what if we change THIS decision" scenarios.
+ */
+export function setActivityPeriod(graph, id, period, value) {
+    const current = OntologyGraphSchema.parse(graph);
+    const periods = current.horizon.periods;
+    if (!Number.isInteger(period) || period < 0 || period >= periods) {
+        throw new Error(`Cannot pin activity "${id}": period ${period} is outside the horizon 0..${periods - 1}`);
+    }
+    if (!Number.isFinite(value) || value < 0) {
+        throw new Error(`Cannot pin activity "${id}": value must be a finite number >= 0`);
+    }
+    const idx = current.activities.findIndex((a) => a.id === id);
+    if (idx === -1) {
+        throw new Error(`Cannot pin activity "${id}": not found`);
+    }
+    const act = current.activities[idx];
+    const lowers = Array.from({ length: periods }, (_, t) => act.period_lower_bounds?.[t] ?? act.lower_bound);
+    const uppers = Array.from({ length: periods }, (_, t) => act.period_upper_bounds?.[t] ?? act.upper_bound);
+    const pinned = act.var_type === 'continuous' ? value : Math.round(value);
+    lowers[period] = pinned;
+    uppers[period] = pinned;
+    const updated = ActivitySchema.parse({
+        ...act,
+        // keep the scalar bounds consistent with the widest period so schema checks still hold
+        lower_bound: Math.min(...lowers),
+        upper_bound: Math.max(...uppers),
+        period_lower_bounds: lowers,
+        period_upper_bounds: uppers,
+    });
+    return OntologyGraphSchema.parse({
+        ...current,
+        activities: current.activities.map((a, i) => (i === idx ? updated : a)),
+    });
+}
+/**
  * Applies a sequence of serializable GraphMutation operations immutably.
  */
 export function applyMutations(graph, mutations) {
@@ -138,6 +174,9 @@ export function applyMutations(graph, mutations) {
                 break;
             case 'remove_node':
                 current = removeNode(current, mutation.kind, mutation.id);
+                break;
+            case 'set_activity_period':
+                current = setActivityPeriod(current, mutation.id, mutation.period, mutation.value);
                 break;
         }
     }

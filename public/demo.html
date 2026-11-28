@@ -165,9 +165,25 @@
         color: var(--err-text);
         border: 1px solid #fecaca;
       }
+      .alert.info {
+        display: block;
+        background: var(--ok-bg);
+        color: var(--ok-text);
+        border: 1px solid #a7f3d0;
+      }
+      .alert.warn {
+        display: block;
+        background: var(--warn-bg);
+        color: var(--warn-text);
+        border: 1px solid #fde68a;
+      }
+      .alert ul {
+        margin: 0.4rem 0 0;
+        padding-inline-start: 1.2rem;
+      }
       .grid-2 {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
         gap: 1rem;
       }
       .metric {
@@ -256,6 +272,41 @@
         padding: 0.4rem 0.75rem;
         font-size: 0.85rem;
       }
+      /* Responsive: wide tables scroll inside their card instead of stretching the page */
+      main > * {
+        min-width: 0;
+      }
+      .table-wrap {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      /* numbers stay left-to-right inside the RTL table (e.g. -6000, 60.0%) */
+      td.num {
+        direction: ltr;
+        unicode-bidi: isolate;
+        text-align: right;
+        white-space: nowrap;
+      }
+      .status-pill {
+        padding: 0.1rem 0.45rem;
+        border-radius: 4px;
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
+      .status-pending { background: var(--warn-bg); color: var(--warn-text); }
+      .status-approved { background: var(--ok-bg); color: var(--ok-text); }
+      .status-rejected { background: var(--err-bg); color: var(--err-text); }
+      .stale {
+        opacity: 0.45;
+        pointer-events: none;
+      }
+      @media (max-width: 600px) {
+        header { padding: 0.75rem 1rem; }
+        .key-input { width: 100%; }
+        .card { padding: 0.9rem; }
+        th, td { padding: 0.35rem 0.4rem; font-size: 0.8rem; }
+        .metric-value { font-size: 1.1rem; }
+      }
     </style>
   </head>
   <body>
@@ -313,14 +364,16 @@
             </div>
           </div>
 
+          <div id="model-warnings" class="alert"></div>
+
           <label>جدول الأنشطة الموصى بها عبر الفترات</label>
-          <div id="schedule-table-wrap"></div>
+          <div id="schedule-table-wrap" class="table-wrap"></div>
 
           <label style="margin-top: 1rem;">الاختناقات والقيود الحاكمة (Bottlenecks)</label>
-          <div id="bottlenecks-wrap"></div>
+          <div id="bottlenecks-wrap" class="table-wrap"></div>
 
           <label style="margin-top: 1rem;">مسار الموارد (Resource Trajectory)</label>
-          <div id="trajectory-wrap"></div>
+          <div id="trajectory-wrap" class="table-wrap"></div>
         </section>
 
         <section class="card">
@@ -358,14 +411,126 @@
             <button type="button" id="btn-bulk-approve" class="secondary">اعتماد الكل</button>
             <button type="button" id="btn-bulk-reject" class="danger">رفض الكل</button>
           </div>
-          <div id="queue-wrap"></div>
+          <div id="queue-wrap" class="table-wrap"></div>
         </section>
       </div>
     </main>
 
     <script>
       let currentTenantId = null;
+      let currentCurrency = '';
 
+      const STATUS_AR = { pending: 'قيد الانتظار', approved: 'معتمد', rejected: 'مرفوض' };
+      const KIND_AR = {
+        resource_min: 'حد أدنى لمورد',
+        resource_max: 'حد أقصى لمورد',
+        coupling_leq: 'قيد ربط (≤)',
+        coupling_geq: 'قيد ربط (≥)',
+        coupling_eq: 'قيد ربط (=)',
+      };
+
+      // ---------- safe rendering helpers ----------
+      function esc(value) {
+        return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+        })[c]);
+      }
+
+      function fmt(value, digits = 2) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return esc(value ?? '—');
+        const v = Math.abs(value) < 1e-9 ? 0 : value;
+        return v.toLocaleString('en-US', { maximumFractionDigits: digits });
+      }
+
+      function fmtMoney(value) {
+        return currentCurrency ? `${fmt(value)} ${currentCurrency}` : fmt(value);
+      }
+
+      // The LLM sometimes still returns Markdown; show it as clean plain text.
+      function stripMarkdown(text) {
+        return String(text ?? '')
+          .replace(/```[a-z]*\n?/gi, '')
+          .replace(/`([^`]*)`/g, '$1')
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .replace(/__([^_]+)__/g, '$1')
+          .replace(/^\s{0,3}#{1,6}\s*/gm, '')
+          .replace(/^\s*[*•]\s+/gm, '- ')
+          .replace(/^\s*-{3,}\s*$/gm, '')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+      }
+
+      // ---------- messages ----------
+      function showMessage(msg, kind = 'error', items = []) {
+        const box = document.getElementById('error-box');
+        box.textContent = '';
+        if (!msg) {
+          box.className = 'alert';
+          return;
+        }
+        box.className = `alert ${kind}`;
+        const p = document.createElement('div');
+        p.textContent = msg;
+        box.appendChild(p);
+        if (items.length > 0) {
+          const ul = document.createElement('ul');
+          for (const item of items) {
+            const li = document.createElement('li');
+            li.textContent = item;
+            ul.appendChild(li);
+          }
+          box.appendChild(ul);
+        }
+        box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      const showError = (msg, items) => showMessage(msg, 'error', items);
+      const showInfo = (msg) => showMessage(msg, 'info');
+
+      // Turns an API error body into a readable Arabic message (+ conflict list when infeasible).
+      async function readError(res, fallback) {
+        let data = {};
+        try {
+          data = await res.json();
+        } catch {
+          /* non-JSON body */
+        }
+        const items = Array.isArray(data.conflicts) ? data.conflicts.map((c) => c.message_ar) : [];
+        let msg = data.error || fallback;
+        if (msg === 'Validation error') msg = 'البيانات المرسلة غير صالحة.';
+        const err = new Error(msg);
+        err.items = items;
+        return err;
+      }
+
+      function getSessionLlmKey() {
+        return document.getElementById('session-api-key').value.trim();
+      }
+
+      function llmHeaders() {
+        const headers = { 'Content-Type': 'application/json' };
+        const key = getSessionLlmKey();
+        if (key) headers['x-llm-api-key'] = key;
+        return headers;
+      }
+
+      const tenantPath = () => `/api/tenants/${encodeURIComponent(currentTenantId)}`;
+
+      // ---------- session (survives reload via ?tenant=) ----------
+      function setTenant(id, currency) {
+        currentTenantId = id;
+        currentCurrency = currency || '';
+        const url = id ? `?tenant=${encodeURIComponent(id)}` : location.pathname;
+        history.replaceState(null, '', url);
+      }
+
+      function clearResults() {
+        setTenant(null);
+        const section = document.getElementById('results-section');
+        section.classList.add('hidden');
+        section.classList.remove('stale');
+      }
+
+      // ---------- status ----------
       async function loadStatus() {
         try {
           const res = await fetch('/demo/status');
@@ -380,42 +545,25 @@
         }
       }
 
-      function showError(msg) {
-        const box = document.getElementById('error-box');
-        if (!msg) {
-          box.textContent = '';
-          box.className = 'alert';
-          return;
-        }
-        box.textContent = msg;
-        box.className = 'alert error';
-      }
-
-      function getSessionLlmKey() {
-        return document.getElementById('session-api-key').value.trim();
-      }
-
+      // ---------- renderers (every dynamic value is escaped) ----------
       function renderSchedule(activities) {
+        const wrap = document.getElementById('schedule-table-wrap');
         const keys = Object.keys(activities || {});
         if (keys.length === 0) {
-          document.getElementById('schedule-table-wrap').innerHTML = '<p>لا توجد أنشطة.</p>';
+          wrap.innerHTML = '<p>لا توجد أنشطة.</p>';
           return;
         }
         const periods = activities[keys[0]].length;
         let html = '<table><thead><tr><th>النشاط</th>';
-        for (let t = 0; t < periods; t++) {
-          html += `<th>فترة ${t}</th>`;
-        }
+        for (let t = 0; t < periods; t++) html += `<th>فترة ${t}</th>`;
         html += '</tr></thead><tbody>';
         for (const k of keys) {
-          html += `<tr><td><strong>${k}</strong></td>`;
-          for (let t = 0; t < periods; t++) {
-            html += `<td>${activities[k][t]}</td>`;
-          }
+          html += `<tr><td><strong>${esc(k)}</strong></td>`;
+          for (let t = 0; t < periods; t++) html += `<td class="num">${fmt(activities[k][t])}</td>`;
           html += '</tr>';
         }
         html += '</tbody></table>';
-        document.getElementById('schedule-table-wrap').innerHTML = html;
+        wrap.innerHTML = html;
       }
 
       function renderBottlenecks(bottlenecks) {
@@ -424,9 +572,11 @@
           wrap.innerHTML = '<p>لا توجد اختناقات مقيدة في هذا الحل.</p>';
           return;
         }
-        let html = '<table><thead><tr><th>النوع</th><th>المعرف</th><th>الفترة</th><th>القيمة</th><th>الحد</th><th>Slack</th></tr></thead><tbody>';
+        let html =
+          '<table><thead><tr><th>النوع</th><th>المعرف</th><th>الفترة</th><th>القيمة</th><th>الحد</th><th>Slack</th><th>قيمة الوحدة الإضافية</th></tr></thead><tbody>';
         for (const b of bottlenecks) {
-          html += `<tr><td>${b.kind}</td><td>${b.id}</td><td>${b.period}</td><td>${b.value}</td><td>${b.bound}</td><td>${b.slack}</td></tr>`;
+          const sp = b.shadow_price === null || b.shadow_price === undefined ? '—' : fmt(b.shadow_price, 4);
+          html += `<tr><td>${esc(KIND_AR[b.kind] || b.kind)}</td><td>${esc(b.id)}</td><td class="num">${esc(b.period)}</td><td class="num">${fmt(b.value)}</td><td class="num">${fmt(b.bound)}</td><td class="num">${fmt(b.slack)}</td><td class="num">${sp}</td></tr>`;
         }
         html += '</tbody></table>';
         wrap.innerHTML = html;
@@ -438,30 +588,23 @@
           wrap.innerHTML = '<p>لا توجد بيانات مسار موارد.</p>';
           return;
         }
-        let html = '<table class="trajectory-table"><thead><tr><th>المورد</th><th>النوع</th>';
-        // Find max periods from any resource
         let maxPeriods = 0;
         for (const rt of trajectory) {
-          if (rt.balances && rt.balances.length > maxPeriods) {
-            maxPeriods = rt.balances.length;
-          }
+          if (Array.isArray(rt.balances) && rt.balances.length > maxPeriods) maxPeriods = rt.balances.length;
         }
-        for (let t = 0; t < maxPeriods; t++) {
-          html += `<th>فترة ${t}</th>`;
-        }
+        let html = '<table class="trajectory-table"><thead><tr><th>المورد</th><th>النوع</th>';
+        for (let t = 0; t < maxPeriods; t++) html += `<th>فترة ${t}</th>`;
         html += '<th>الحد الأقصى</th><th>الإشغال %</th><th>Slack min</th><th>Slack max</th></tr></thead><tbody>';
+        const list = (arr, suffix = '') =>
+          Array.isArray(arr) && arr.length > 0
+            ? arr.map((v) => (typeof v === 'number' ? fmt(v, 1) + suffix : '—')).join('، ')
+            : '—';
         for (const rt of trajectory) {
-          html += `<tr><td><strong>${rt.resource_id}</strong></td><td>${rt.type === 'accumulating' ? 'تراكمي' : 'سعة لحظية'}</td>`;
-          for (let t = 0; t < maxPeriods; t++) {
-            const val = rt.balances?.[t] ?? '-';
-            html += `<td>${typeof val === 'number' ? val.toFixed(2) : val}</td>`;
-          }
-          html += `<td>${rt.max_bound !== undefined ? rt.max_bound.toFixed(2) : '—'}</td>`;
-          const util = rt.utilization_pct?.[0] !== undefined ? rt.utilization_pct.map(v => v !== null ? v.toFixed(1) + '%' : '—').join(', ') : '—';
-          html += `<td>${util}</td>`;
-          const minSlack = rt.soft_min_slacks?.map(v => v.toFixed(2)).join(', ') ?? '—';
-          const maxSlack = rt.soft_max_slacks?.map(v => v.toFixed(2)).join(', ') ?? '—';
-          html += `<td>${minSlack}</td><td>${maxSlack}</td></tr>`;
+          html += `<tr><td><strong>${esc(rt.resource_id)}</strong></td><td>${rt.type === 'accumulating' ? 'تراكمي' : 'سعة لحظية'}</td>`;
+          for (let t = 0; t < maxPeriods; t++) html += `<td class="num">${fmt(rt.balances?.[t])}</td>`;
+          html += `<td class="num">${typeof rt.max_bound === 'number' ? fmt(rt.max_bound) : '—'}</td>`;
+          html += `<td class="num">${list(rt.utilization_pct, '%')}</td>`;
+          html += `<td class="num">${list(rt.soft_min_slacks)}</td><td class="num">${list(rt.soft_max_slacks)}</td></tr>`;
         }
         html += '</tbody></table>';
         wrap.innerHTML = html;
@@ -473,25 +616,27 @@
           wrap.innerHTML = '<p>لا توجد قرارات موجبة في الطابور.</p>';
           return;
         }
-        let html = '<table><thead><tr><th>النشاط</th><th>الفترة</th><th>الكمية</th><th>الأثر على الربح</th><th>الحالة</th><th>إجراء</th><th>ماذا لو</th></tr></thead><tbody>';
+        let html =
+          '<table><thead><tr><th>النشاط</th><th>الفترة</th><th>الكمية</th><th>الأثر على الربح</th><th>الحالة</th><th>إجراء</th><th>ماذا لو</th></tr></thead><tbody>';
         for (const p of proposals) {
-          const actionsHtml =
-            p.status === 'pending'
-              ? `<button type="button" onclick="decideItem('${p.id}', 'approve')">اعتماد</button>
-                 <button type="button" class="danger" onclick="decideItem('${p.id}', 'reject')">رفض</button>`
-              : `<span>${p.status === 'approved' ? 'معتمد' : 'مرفوض'}</span>`;
-          // Quick what-if buttons: +10%, -10%, zero out
-          const whatIfHtml = `
-            <button type="button" class="what-if-btn" onclick="askWhatIf('ماذا لو زادت ${p.activity_id} في الفترة ${p.period} بنسبة 10%؟')">+10%</button>
-            <button type="button" class="what-if-btn" onclick="askWhatIf('ماذا لو انخفضت ${p.activity_id} في الفترة ${p.period} بنسبة 10%؟')">-10%</button>
-            <button type="button" class="what-if-btn" onclick="askWhatIf('ماذا لو ألغينا ${p.activity_id} في الفترة ${p.period}؟')">صفر</button>
-          `;
+          const pending = p.status === 'pending';
+          const actionsHtml = pending
+            ? `<button type="button" data-act="approve" data-id="${esc(p.id)}">اعتماد</button>
+               <button type="button" class="danger" data-act="reject" data-id="${esc(p.id)}">رفض</button>`
+            : `<span>${esc(STATUS_AR[p.status] || p.status)}</span>`;
+          const attrs = `data-activity="${esc(p.activity_id)}" data-period="${esc(p.period)}" data-qty="${esc(p.recommended_quantity)}"`;
+          // quick what-ifs only make sense for decisions that are still open
+          const whatIfHtml = pending
+            ? `<button type="button" class="what-if-btn" data-act="whatif" data-factor="1.1" ${attrs}>+10%</button>
+               <button type="button" class="what-if-btn" data-act="whatif" data-factor="0.9" ${attrs}>-10%</button>
+               <button type="button" class="what-if-btn" data-act="whatif" data-factor="0" ${attrs}>صفر</button>`
+            : '—';
           html += `<tr>
-            <td>${p.activity_id}</td>
-            <td>${p.period}</td>
-            <td>${p.recommended_quantity}</td>
-            <td>${p.expected_profit_contribution}</td>
-            <td>${p.status}</td>
+            <td>${esc(p.activity_id)}</td>
+            <td class="num">${esc(p.period)}</td>
+            <td class="num">${fmt(p.recommended_quantity)}</td>
+            <td class="num">${fmtMoney(p.expected_profit_contribution)}</td>
+            <td><span class="status-pill status-${esc(p.status)}">${esc(STATUS_AR[p.status] || p.status)}</span></td>
             <td>${actionsHtml}</td>
             <td>${whatIfHtml}</td>
           </tr>`;
@@ -500,107 +645,150 @@
         wrap.innerHTML = html;
       }
 
-      window.askWhatIf = async function(question) {
-        if (!currentTenantId) return;
-        document.getElementById('ask-input').value = question;
-        const btn = document.getElementById('btn-ask');
-        btn.disabled = true;
-        try {
-          const headers = { 'Content-Type': 'application/json' };
-          const key = getSessionLlmKey();
-          if (key) headers['x-llm-api-key'] = key;
-
-          const res = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/ask`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ question }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'فشل الاستعلام');
-
-          const box = document.getElementById('ask-answer');
-          box.classList.remove('hidden');
-          box.textContent = data.answer;
-
-          if (data.mode === 'what_if' && data.whatIf) {
-            // Show what-if comparison in answer box
-            const whatIf = data.whatIf;
-            box.textContent += `\n\n--- مقارنة السيناريو ---\nأساس: ${whatIf.baseline.solution.objective_value}\nسيناريو: ${whatIf.scenario.solution.objective_value}\nفرق: ${whatIf.objectiveDelta >= 0 ? '+' : ''}${whatIf.objectiveDelta}`;
-          }
-        } catch (err) {
-          showError(err.message);
-        } finally {
-          btn.disabled = false;
+      function renderModelWarnings(warnings) {
+        const box = document.getElementById('model-warnings');
+        box.textContent = '';
+        if (!warnings || warnings.length === 0) {
+          box.className = 'alert';
+          return;
         }
-      };
-
-      window.decideItem = async function (decisionId, action) {
-        if (!currentTenantId) return;
-        showError('');
-        try {
-          const res = await fetch(
-            `/api/tenants/${encodeURIComponent(currentTenantId)}/decisions/${encodeURIComponent(decisionId)}/decide`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ action }),
-            },
-          );
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'فشل تحديث القرار');
-
-          const listRes = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/decisions`);
-          const listJson = await listRes.json();
-          renderQueue(listJson.decisions);
-        } catch (err) {
-          showError(err.message);
+        box.className = 'alert warn';
+        const title = document.createElement('div');
+        title.textContent = 'تحذير: النموذج المستخرج قد لا يعكس نشاطك بدقة. راجع النقاط التالية قبل الاعتماد:';
+        box.appendChild(title);
+        const ul = document.createElement('ul');
+        for (const w of warnings) {
+          const li = document.createElement('li');
+          li.textContent = w;
+          ul.appendChild(li);
         }
-      };
-
-      async function bulkDecide(action) {
-        if (!currentTenantId) return;
-        showError('');
-        const periodSelect = document.getElementById('bulk-period-select');
-        const period = periodSelect.value === '' ? undefined : parseInt(periodSelect.value, 10);
-        try {
-          const res = await fetch(
-            `/api/tenants/${encodeURIComponent(currentTenantId)}/decisions/bulk-decide`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ action, period }),
-            },
-          );
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'فشل الاعتماد الجماعي');
-          showError(`تم ${action === 'approve' ? 'اعتماد' : 'رفض'} ${data.updated_count} قرار(ات)`);
-          const listRes = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/decisions`);
-          const listJson = await listRes.json();
-          renderQueue(listJson.decisions);
-        } catch (err) {
-          showError(err.message);
-        }
+        box.appendChild(ul);
       }
 
-      document.getElementById('btn-bulk-approve').addEventListener('click', () => bulkDecide('approve'));
-      document.getElementById('btn-bulk-reject').addEventListener('click', () => bulkDecide('reject'));
-
-      function populatePeriodSelect(activities) {
+      function populatePeriodSelect(periods) {
         const select = document.getElementById('bulk-period-select');
-        const keys = Object.keys(activities || {});
-        if (keys.length === 0) return;
-        const periods = activities[keys[0]].length;
-        // Clear existing options except first two
-        while (select.options.length > 2) {
-          select.remove(2);
-        }
+        while (select.options.length > 2) select.remove(2);
         for (let t = 1; t < periods; t++) {
           const opt = document.createElement('option');
           opt.value = String(t);
           opt.textContent = `الفترة ${t}`;
           select.appendChild(opt);
         }
+        select.value = '';
       }
+
+      function periodsOf(activities) {
+        const keys = Object.keys(activities || {});
+        return keys.length ? activities[keys[0]].length : 0;
+      }
+
+      function renderRun(data) {
+        const section = document.getElementById('results-section');
+        section.classList.remove('hidden', 'stale');
+        const sol = data.run.solution_json;
+        document.getElementById('metric-objective').textContent = fmtMoney(data.run.objective_value);
+        renderSchedule(sol.activities);
+        renderBottlenecks(data.bottlenecks);
+        renderTrajectory(data.resource_trajectory || sol.resource_trajectory);
+        if (data.graph) document.getElementById('graph-json-box').textContent = JSON.stringify(data.graph, null, 2);
+        renderQueue(data.proposals);
+        populatePeriodSelect(periodsOf(sol.activities));
+      }
+
+      async function refreshQueue() {
+        const listRes = await fetch(`${tenantPath()}/decisions`);
+        if (!listRes.ok) throw await readError(listRes, 'تعذّر تحميل طابور القرارات');
+        const listJson = await listRes.json();
+        renderQueue(listJson.decisions);
+      }
+
+      // ---------- decisions ----------
+      async function decideItem(decisionId, action) {
+        if (!currentTenantId) return;
+        showMessage('');
+        try {
+          const res = await fetch(`${tenantPath()}/decisions/${encodeURIComponent(decisionId)}/decide`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          if (!res.ok) throw await readError(res, 'فشل تحديث القرار');
+          await refreshQueue();
+          showInfo(action === 'approve' ? 'تم اعتماد القرار.' : 'تم رفض القرار.');
+        } catch (err) {
+          showError(err.message, err.items);
+        }
+      }
+
+      async function bulkDecide(action) {
+        if (!currentTenantId) return;
+        showMessage('');
+        const periodSelect = document.getElementById('bulk-period-select');
+        const period = periodSelect.value === '' ? undefined : parseInt(periodSelect.value, 10);
+        try {
+          const res = await fetch(`${tenantPath()}/decisions/bulk-decide`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, period }),
+          });
+          if (!res.ok) throw await readError(res, 'فشل التنفيذ الجماعي');
+          const data = await res.json();
+          await refreshQueue();
+          showInfo(`تم ${action === 'approve' ? 'اعتماد' : 'رفض'} ${data.updated_count} قرار(ات).`);
+        } catch (err) {
+          showError(err.message, err.items);
+        }
+      }
+
+      // Deterministic quick what-if: pins ONE activity in ONE period (no LLM involved).
+      async function quickWhatIf(activityId, period, qty, factor) {
+        if (!currentTenantId) return;
+        showMessage('');
+        const value = factor === 0 ? 0 : Math.round(qty * factor * 1e6) / 1e6;
+        const box = document.getElementById('ask-answer');
+        try {
+          const res = await fetch(`${tenantPath()}/what-if`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mutations: [{ type: 'set_activity_period', id: activityId, period, value }],
+            }),
+          });
+          if (!res.ok) throw await readError(res, 'تعذّر تنفيذ المحاكاة');
+          const w = await res.json();
+          const delta = w.objectiveDelta;
+          box.classList.remove('hidden');
+          box.textContent = [
+            `سيناريو: ${activityId} في الفترة ${period} = ${fmt(value)} (بدلاً من ${fmt(qty)})`,
+            `صافي الربح الحالي: ${fmtMoney(w.baseline.solution.objective_value)}`,
+            `صافي الربح في السيناريو: ${fmtMoney(w.scenario.solution.objective_value)}`,
+            `الفرق: ${delta >= 0 ? '+' : ''}${fmtMoney(delta)}`,
+            'ملاحظة: هذه محاكاة فقط ولم تُغيّر الخطة المعتمدة.',
+          ].join('\n');
+          box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch (err) {
+          showError(err.message, err.items);
+        }
+      }
+
+      document.getElementById('queue-wrap').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-act]');
+        if (!btn) return;
+        const act = btn.dataset.act;
+        if (act === 'approve' || act === 'reject') {
+          decideItem(btn.dataset.id, act);
+        } else if (act === 'whatif') {
+          quickWhatIf(
+            btn.dataset.activity,
+            parseInt(btn.dataset.period, 10),
+            Number(btn.dataset.qty),
+            Number(btn.dataset.factor),
+          );
+        }
+      });
+
+      document.getElementById('btn-bulk-approve').addEventListener('click', () => bulkDecide('approve'));
+      document.getElementById('btn-bulk-reject').addEventListener('click', () => bulkDecide('reject'));
 
       document.getElementById('btn-fill-sample').addEventListener('click', () => {
         document.getElementById('tenant-name').value = 'متجر الوادي الأخضر';
@@ -610,8 +798,9 @@
           'أفق التخطيط 3 أيام. الحد الأقصى للتوصيل اليومي 25 وحدة، وأقصى طلب يومي متوقع 30 وحدة. الحد الأدنى لطلب الشراء من المورد 10 وحدات ويصل في اليوم التالي.';
       });
 
+      // ---------- onboarding + solve ----------
       document.getElementById('btn-solve').addEventListener('click', async () => {
-        showError('');
+        showMessage('');
         const problemDescription = document.getElementById('problem-desc').value.trim();
         const constraintsText = document.getElementById('constraints-text').value.trim();
         const tenantName = document.getElementById('tenant-name').value.trim() || undefined;
@@ -623,83 +812,108 @@
         const btn = document.getElementById('btn-solve');
         btn.disabled = true;
         btn.textContent = 'جاري التحويل والحل...';
+        // previous results must not stay actionable while a new problem is being solved
+        document.getElementById('results-section').classList.add('stale');
 
         try {
-          const headers = { 'Content-Type': 'application/json' };
-          const key = getSessionLlmKey();
-          if (key) headers['x-llm-api-key'] = key;
-
           const res = await fetch('/api/demo/chat-onboard', {
             method: 'POST',
-            headers,
+            headers: llmHeaders(),
             body: JSON.stringify({ problemDescription, constraintsText, tenantName }),
           });
+          if (!res.ok) throw await readError(res, 'فشل التنفيذ');
           const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'فشل التنفيذ');
 
-          currentTenantId = data.tenant.id;
-          document.getElementById('results-section').classList.remove('hidden');
-          document.getElementById('metric-objective').textContent = String(data.run.objective_value);
+          setTenant(data.tenant.id, data.tenant.currency);
+          renderRun(data);
+          const warnings = data.model_warnings || [];
           document.getElementById('metric-audit').textContent = data.audit_passed
             ? 'Audit Passed ✓'
-            : 'Audit Failed';
-          renderSchedule(data.run.solution_json.activities);
-          renderBottlenecks(data.bottlenecks);
-          renderTrajectory(data.resource_trajectory);
-          document.getElementById('explanation-box').textContent = data.explanation;
-          document.getElementById('graph-json-box').textContent = JSON.stringify(data.graph, null, 2);
-          renderQueue(data.proposals);
-          populatePeriodSelect(data.run.solution_json.activities);
+            : warnings.length > 0
+              ? 'تحذير: النموذج مشكوك فيه'
+              : 'Audit Failed';
+          renderModelWarnings(warnings);
+          document.getElementById('explanation-box').textContent = stripMarkdown(data.explanation);
+          document.getElementById('ask-answer').classList.add('hidden');
         } catch (err) {
-          showError(err.message);
+          clearResults();
+          showError(err.message, err.items);
         } finally {
           btn.disabled = false;
           btn.textContent = 'تحويل لرياضيات وحلّ بالمحرك الحتمي';
         }
       });
 
+      // ---------- free-text questions ----------
       document.getElementById('btn-ask').addEventListener('click', async () => {
         if (!currentTenantId) return;
-        showError('');
+        showMessage('');
         const question = document.getElementById('ask-input').value.trim();
         if (!question) return;
 
         const btn = document.getElementById('btn-ask');
         btn.disabled = true;
         try {
-          const headers = { 'Content-Type': 'application/json' };
-          const key = getSessionLlmKey();
-          if (key) headers['x-llm-api-key'] = key;
-
-          const res = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/ask`, {
+          const res = await fetch(`${tenantPath()}/ask`, {
             method: 'POST',
-            headers,
+            headers: llmHeaders(),
             body: JSON.stringify({ question }),
           });
+          if (!res.ok) throw await readError(res, 'فشل الاستعلام');
           const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'فشل الاستعلام');
 
           const box = document.getElementById('ask-answer');
           box.classList.remove('hidden');
-          box.textContent = data.answer;
+          let text = stripMarkdown(data.answer);
+          if (data.mode === 'what_if' && data.whatIf) {
+            const w = data.whatIf;
+            text += `\n\nمقارنة السيناريو:\nالحالي: ${fmtMoney(w.baseline.solution.objective_value)}\nالسيناريو: ${fmtMoney(w.scenario.solution.objective_value)}\nالفرق: ${w.objectiveDelta >= 0 ? '+' : ''}${fmtMoney(w.objectiveDelta)}`;
+          }
+          box.textContent = text;
 
           if (data.mode === 'mutate' && data.run) {
-            document.getElementById('metric-objective').textContent = String(data.run.objective_value);
-            renderSchedule(data.run.solution_json.activities);
-            renderBottlenecks(data.bottlenecks);
-            renderTrajectory(data.resource_trajectory);
-            document.getElementById('graph-json-box').textContent = JSON.stringify(data.graph, null, 2);
-            renderQueue(data.proposals);
-            populatePeriodSelect(data.run.solution_json.activities);
+            renderRun(data);
           }
         } catch (err) {
-          showError(err.message);
+          showError(err.message, err.items);
         } finally {
           btn.disabled = false;
         }
       });
 
+      // ---------- restore the session after a reload ----------
+      async function restoreSession() {
+        const id = new URLSearchParams(location.search).get('tenant');
+        if (!id) return;
+        try {
+          currentTenantId = id;
+          const [graphRes, decRes] = await Promise.all([
+            fetch(`${tenantPath()}/graph`),
+            fetch(`${tenantPath()}/decisions`),
+          ]);
+          if (!graphRes.ok || !decRes.ok) throw new Error('not found');
+          const graphJson = await graphRes.json();
+          const decJson = await decRes.json();
+          setTenant(id, 'EGP');
+          const section = document.getElementById('results-section');
+          section.classList.remove('hidden', 'stale');
+          document.getElementById('graph-json-box').textContent = JSON.stringify(graphJson.graph, null, 2);
+          document.getElementById('schedule-table-wrap').innerHTML =
+            '<p>تمت استعادة الجلسة: يظهر النموذج وطابور القرارات المحفوظ. أعد الحل لعرض الجدول والاختناقات.</p>';
+          document.getElementById('bottlenecks-wrap').innerHTML = '';
+          document.getElementById('trajectory-wrap').innerHTML = '';
+          document.getElementById('metric-objective').textContent = '—';
+          document.getElementById('metric-audit').textContent = '—';
+          renderQueue(decJson.decisions);
+          populatePeriodSelect(graphJson.graph?.horizon?.periods ?? 0);
+        } catch {
+          clearResults();
+          showError('تعذّر استعادة الجلسة السابقة (ربما أُعيد تشغيل الخادم). ابدأ من جديد.');
+        }
+      }
+
       loadStatus();
+      restoreSession();
     </script>
   </body>
 </html>
