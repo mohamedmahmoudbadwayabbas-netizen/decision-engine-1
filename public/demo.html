@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>محرك ذكاء القرارات — العرض الحي</title>
+    <style>
+      :root {
+        --bg: #faf8f5;
+        --surface: #ffffff;
+        --primary: #064e3b;
+        --primary-hover: #04392b;
+        --border: #d6d3cd;
+        --text: #1c1917;
+        --muted: #57534e;
+        --ok-bg: #ecfdf5;
+        --ok-text: #065f46;
+        --warn-bg: #fef3c7;
+        --warn-text: #92400e;
+        --err-bg: #fef2f2;
+        --err-text: #991b1b;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+      header {
+        background: var(--primary);
+        color: #ffffff;
+        padding: 1rem 1.5rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+      header h1 {
+        margin: 0;
+        font-size: 1.2rem;
+        font-weight: 700;
+      }
+      .status-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+        font-size: 0.85rem;
+      }
+      .badge {
+        padding: 0.25rem 0.6rem;
+        border-radius: 4px;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.16);
+        color: #ffffff;
+      }
+      .badge.ok {
+        background: var(--ok-bg);
+        color: var(--ok-text);
+      }
+      .badge.warn {
+        background: var(--warn-bg);
+        color: var(--warn-text);
+      }
+      .key-input {
+        padding: 0.35rem 0.6rem;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
+        font-size: 0.85rem;
+        width: 240px;
+      }
+      .key-input::placeholder {
+        color: rgba(255, 255, 255, 0.7);
+      }
+      main {
+        max-width: 1120px;
+        margin: 1.5rem auto;
+        padding: 0 1rem 3rem;
+        display: grid;
+        gap: 1.25rem;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 1.25rem;
+      }
+      .card h2 {
+        margin: 0 0 0.75rem;
+        font-size: 1.05rem;
+        color: var(--primary);
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 0.45rem;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        font-size: 0.9rem;
+        margin-bottom: 0.35rem;
+      }
+      textarea,
+      input[type="text"] {
+        width: 100%;
+        padding: 0.65rem 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        font-family: inherit;
+        font-size: 0.95rem;
+        background: #ffffff;
+        color: var(--text);
+        margin-bottom: 0.9rem;
+      }
+      textarea {
+        min-height: 90px;
+        resize: vertical;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        align-items: center;
+      }
+      button {
+        padding: 0.55rem 1.1rem;
+        border: 1px solid var(--primary);
+        border-radius: 4px;
+        background: var(--primary);
+        color: #ffffff;
+        font-family: inherit;
+        font-size: 0.9rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        background: var(--primary-hover);
+      }
+      button.secondary {
+        background: #ffffff;
+        color: var(--primary);
+      }
+      button.danger {
+        background: #991b1b;
+        border-color: #991b1b;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .alert {
+        padding: 0.75rem 1rem;
+        border-radius: 4px;
+        font-size: 0.9rem;
+        display: none;
+      }
+      .alert.error {
+        display: block;
+        background: var(--err-bg);
+        color: var(--err-text);
+        border: 1px solid #fecaca;
+      }
+      .grid-2 {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 1rem;
+      }
+      .metric {
+        padding: 0.85rem;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        background: var(--bg);
+      }
+      .metric-label {
+        font-size: 0.82rem;
+        color: var(--muted);
+      }
+      .metric-value {
+        font-size: 1.35rem;
+        font-weight: 700;
+        color: var(--primary);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.88rem;
+        margin-top: 0.5rem;
+      }
+      th,
+      td {
+        border: 1px solid var(--border);
+        padding: 0.5rem 0.65rem;
+        text-align: right;
+      }
+      th {
+        background: var(--bg);
+        color: var(--primary);
+        font-weight: 700;
+      }
+      pre {
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 0.75rem;
+        overflow-x: auto;
+        font-size: 0.82rem;
+        direction: ltr;
+        text-align: left;
+      }
+      .explanation-box {
+        white-space: pre-wrap;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 0.9rem;
+        font-size: 0.95rem;
+      }
+      .hidden {
+        display: none;
+      }
+      .what-if-btn {
+        margin: 0.15rem;
+        padding: 0.3rem 0.6rem;
+        font-size: 0.75rem;
+        background: #e8f5e9;
+        color: var(--primary);
+        border: 1px solid var(--primary);
+      }
+      .what-if-btn:hover:not(:disabled) {
+        background: var(--primary);
+        color: #ffffff;
+      }
+      .trajectory-table {
+        font-size: 0.8rem;
+      }
+      .trajectory-table th, .trajectory-table td {
+        padding: 0.35rem 0.5rem;
+      }
+      .bulk-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        align-items: center;
+        margin-bottom: 0.75rem;
+        padding: 0.75rem;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+      }
+      .bulk-actions select, .bulk-actions button {
+        padding: 0.4rem 0.75rem;
+        font-size: 0.85rem;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>محرك ذكاء القرارات الحتمي (MILP + Post-Solve Auditor)</h1>
+      <div class="status-bar">
+        <span id="llm-badge" class="badge">LLM: جاري الفحص...</span>
+        <span id="storage-badge" class="badge">Storage: ...</span>
+        <input
+          id="session-api-key"
+          class="key-input"
+          type="password"
+          placeholder="مفتاح Google AI Studio (اختياري للجلسة)"
+        />
+      </div>
+    </header>
+
+    <main>
+      <div id="error-box" class="alert"></div>
+
+      <section class="card">
+        <h2>1. وصف المشكلة التشغيلية والقيود (بالعربية الحرة)</h2>
+        <label for="tenant-name">اسم المنشأة / المشروع (اختياري)</label>
+        <input id="tenant-name" type="text" placeholder="مثال: متجر الوادي الأخضر" />
+
+        <label for="problem-desc">وصف النشاط والأهداف والموارد</label>
+        <textarea
+          id="problem-desc"
+          placeholder="اكتب هنا طبيعة عملك، المنتجات أو الأنشطة، الأسعار، التكاليف، ورأس المال المتاح..."
+        ></textarea>
+
+        <label for="constraints-text">القيود، السعات، والحدود الزمنية</label>
+        <textarea
+          id="constraints-text"
+          placeholder="اكتب هنا القيود مثل: عدد الأيام، الحد الأقصى للتوصيل اليومي، سعة المخزن، أو الحد الأدنى للطلب..."
+        ></textarea>
+
+        <div class="actions">
+          <button id="btn-solve" type="button">تحويل لرياضيات وحلّ بالمحرك الحتمي</button>
+          <button id="btn-fill-sample" type="button" class="secondary">تعبئة مثال للاختبار</button>
+        </div>
+      </section>
+
+      <div id="results-section" class="hidden">
+        <section class="card">
+          <h2>2. نتائج المحرك الحتمي (HiGHS MILP) والتدقيق الحسابي</h2>
+          <div class="grid-2" style="margin-bottom: 1rem;">
+            <div class="metric">
+              <div class="metric-label">صافي الربح / دالة الهدف (Objective)</div>
+              <div id="metric-objective" class="metric-value">-</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">حالة المدقق المستقل (Independent Auditor)</div>
+              <div id="metric-audit" class="metric-value">-</div>
+            </div>
+          </div>
+
+          <label>جدول الأنشطة الموصى بها عبر الفترات</label>
+          <div id="schedule-table-wrap"></div>
+
+          <label style="margin-top: 1rem;">الاختناقات والقيود الحاكمة (Bottlenecks)</label>
+          <div id="bottlenecks-wrap"></div>
+
+          <label style="margin-top: 1rem;">مسار الموارد (Resource Trajectory)</label>
+          <div id="trajectory-wrap"></div>
+        </section>
+
+        <section class="card">
+          <h2>3. التفسير التنفيذي المقيد بالأرقام الحقيقية</h2>
+          <div id="explanation-box" class="explanation-box"></div>
+        </section>
+
+        <section class="card">
+          <h2>4. النموذج الرياضي المستخرج (OntologyGraph)</h2>
+          <pre id="graph-json-box"></pre>
+        </section>
+
+        <section class="card">
+          <h2>5. محاكاة "ماذا لو" ومتابعة المحادثة</h2>
+          <label for="ask-input">اسأل سؤالاً تحليلياً أو جرّب سيناريو ماذا لو</label>
+          <input
+            id="ask-input"
+            type="text"
+            placeholder="مثال: ماذا لو زادت سعة التوصيل اليومية إلى 50؟ أو لماذا هذا الربح؟"
+          />
+          <div class="actions">
+            <button id="btn-ask" type="button">اسأل / نفّذ المحاكاة</button>
+          </div>
+          <div id="ask-answer" class="explanation-box hidden" style="margin-top: 0.9rem;"></div>
+        </section>
+
+        <section class="card">
+          <h2>6. طابور اعتماد القرارات (Decision Queue)</h2>
+          <div class="bulk-actions">
+            <label>فترة الاستهداف: </label>
+            <select id="bulk-period-select">
+              <option value="">كل الفترات</option>
+              <option value="0">الفترة 0 (الحالية)</option>
+            </select>
+            <button type="button" id="btn-bulk-approve" class="secondary">اعتماد الكل</button>
+            <button type="button" id="btn-bulk-reject" class="danger">رفض الكل</button>
+          </div>
+          <div id="queue-wrap"></div>
+        </section>
+      </div>
+    </main>
+
+    <script>
+      let currentTenantId = null;
+
+      async function loadStatus() {
+        try {
+          const res = await fetch('/demo/status');
+          const data = await res.json();
+          const llmBadge = document.getElementById('llm-badge');
+          const storageBadge = document.getElementById('storage-badge');
+          llmBadge.textContent = `LLM: ${data.llm} (${data.model})`;
+          llmBadge.className = `badge ${data.llm === 'enabled' ? 'ok' : 'warn'}`;
+          storageBadge.textContent = `Storage: ${data.storage}`;
+        } catch {
+          document.getElementById('llm-badge').textContent = 'LLM: غير متصل';
+        }
+      }
+
+      function showError(msg) {
+        const box = document.getElementById('error-box');
+        if (!msg) {
+          box.textContent = '';
+          box.className = 'alert';
+          return;
+        }
+        box.textContent = msg;
+        box.className = 'alert error';
+      }
+
+      function getSessionLlmKey() {
+        return document.getElementById('session-api-key').value.trim();
+      }
+
+      function renderSchedule(activities) {
+        const keys = Object.keys(activities || {});
+        if (keys.length === 0) {
+          document.getElementById('schedule-table-wrap').innerHTML = '<p>لا توجد أنشطة.</p>';
+          return;
+        }
+        const periods = activities[keys[0]].length;
+        let html = '<table><thead><tr><th>النشاط</th>';
+        for (let t = 0; t < periods; t++) {
+          html += `<th>فترة ${t}</th>`;
+        }
+        html += '</tr></thead><tbody>';
+        for (const k of keys) {
+          html += `<tr><td><strong>${k}</strong></td>`;
+          for (let t = 0; t < periods; t++) {
+            html += `<td>${activities[k][t]}</td>`;
+          }
+          html += '</tr>';
+        }
+        html += '</tbody></table>';
+        document.getElementById('schedule-table-wrap').innerHTML = html;
+      }
+
+      function renderBottlenecks(bottlenecks) {
+        const wrap = document.getElementById('bottlenecks-wrap');
+        if (!bottlenecks || bottlenecks.length === 0) {
+          wrap.innerHTML = '<p>لا توجد اختناقات مقيدة في هذا الحل.</p>';
+          return;
+        }
+        let html = '<table><thead><tr><th>النوع</th><th>المعرف</th><th>الفترة</th><th>القيمة</th><th>الحد</th><th>Slack</th></tr></thead><tbody>';
+        for (const b of bottlenecks) {
+          html += `<tr><td>${b.kind}</td><td>${b.id}</td><td>${b.period}</td><td>${b.value}</td><td>${b.bound}</td><td>${b.slack}</td></tr>`;
+        }
+        html += '</tbody></table>';
+        wrap.innerHTML = html;
+      }
+
+      function renderTrajectory(trajectory) {
+        const wrap = document.getElementById('trajectory-wrap');
+        if (!trajectory || trajectory.length === 0) {
+          wrap.innerHTML = '<p>لا توجد بيانات مسار موارد.</p>';
+          return;
+        }
+        let html = '<table class="trajectory-table"><thead><tr><th>المورد</th><th>النوع</th>';
+        // Find max periods from any resource
+        let maxPeriods = 0;
+        for (const rt of trajectory) {
+          if (rt.balances && rt.balances.length > maxPeriods) {
+            maxPeriods = rt.balances.length;
+          }
+        }
+        for (let t = 0; t < maxPeriods; t++) {
+          html += `<th>فترة ${t}</th>`;
+        }
+        html += '<th>الحد الأقصى</th><th>الإشغال %</th><th>Slack min</th><th>Slack max</th></tr></thead><tbody>';
+        for (const rt of trajectory) {
+          html += `<tr><td><strong>${rt.resource_id}</strong></td><td>${rt.type === 'accumulating' ? 'تراكمي' : 'سعة لحظية'}</td>`;
+          for (let t = 0; t < maxPeriods; t++) {
+            const val = rt.balances?.[t] ?? '-';
+            html += `<td>${typeof val === 'number' ? val.toFixed(2) : val}</td>`;
+          }
+          html += `<td>${rt.max_bound !== undefined ? rt.max_bound.toFixed(2) : '—'}</td>`;
+          const util = rt.utilization_pct?.[0] !== undefined ? rt.utilization_pct.map(v => v !== null ? v.toFixed(1) + '%' : '—').join(', ') : '—';
+          html += `<td>${util}</td>`;
+          const minSlack = rt.soft_min_slacks?.map(v => v.toFixed(2)).join(', ') ?? '—';
+          const maxSlack = rt.soft_max_slacks?.map(v => v.toFixed(2)).join(', ') ?? '—';
+          html += `<td>${minSlack}</td><td>${maxSlack}</td></tr>`;
+        }
+        html += '</tbody></table>';
+        wrap.innerHTML = html;
+      }
+
+      function renderQueue(proposals) {
+        const wrap = document.getElementById('queue-wrap');
+        if (!proposals || proposals.length === 0) {
+          wrap.innerHTML = '<p>لا توجد قرارات موجبة في الطابور.</p>';
+          return;
+        }
+        let html = '<table><thead><tr><th>النشاط</th><th>الفترة</th><th>الكمية</th><th>الأثر على الربح</th><th>الحالة</th><th>إجراء</th><th>ماذا لو</th></tr></thead><tbody>';
+        for (const p of proposals) {
+          const actionsHtml =
+            p.status === 'pending'
+              ? `<button type="button" onclick="decideItem('${p.id}', 'approve')">اعتماد</button>
+                 <button type="button" class="danger" onclick="decideItem('${p.id}', 'reject')">رفض</button>`
+              : `<span>${p.status === 'approved' ? 'معتمد' : 'مرفوض'}</span>`;
+          // Quick what-if buttons: +10%, -10%, zero out
+          const whatIfHtml = `
+            <button type="button" class="what-if-btn" onclick="askWhatIf('ماذا لو زادت ${p.activity_id} في الفترة ${p.period} بنسبة 10%؟')">+10%</button>
+            <button type="button" class="what-if-btn" onclick="askWhatIf('ماذا لو انخفضت ${p.activity_id} في الفترة ${p.period} بنسبة 10%؟')">-10%</button>
+            <button type="button" class="what-if-btn" onclick="askWhatIf('ماذا لو ألغينا ${p.activity_id} في الفترة ${p.period}؟')">صفر</button>
+          `;
+          html += `<tr>
+            <td>${p.activity_id}</td>
+            <td>${p.period}</td>
+            <td>${p.recommended_quantity}</td>
+            <td>${p.expected_profit_contribution}</td>
+            <td>${p.status}</td>
+            <td>${actionsHtml}</td>
+            <td>${whatIfHtml}</td>
+          </tr>`;
+        }
+        html += '</tbody></table>';
+        wrap.innerHTML = html;
+      }
+
+      window.askWhatIf = async function(question) {
+        if (!currentTenantId) return;
+        document.getElementById('ask-input').value = question;
+        const btn = document.getElementById('btn-ask');
+        btn.disabled = true;
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          const key = getSessionLlmKey();
+          if (key) headers['x-llm-api-key'] = key;
+
+          const res = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/ask`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ question }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'فشل الاستعلام');
+
+          const box = document.getElementById('ask-answer');
+          box.classList.remove('hidden');
+          box.textContent = data.answer;
+
+          if (data.mode === 'what_if' && data.whatIf) {
+            // Show what-if comparison in answer box
+            const whatIf = data.whatIf;
+            box.textContent += `\n\n--- مقارنة السيناريو ---\nأساس: ${whatIf.baseline.solution.objective_value}\nسيناريو: ${whatIf.scenario.solution.objective_value}\nفرق: ${whatIf.objectiveDelta >= 0 ? '+' : ''}${whatIf.objectiveDelta}`;
+          }
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      window.decideItem = async function (decisionId, action) {
+        if (!currentTenantId) return;
+        showError('');
+        try {
+          const res = await fetch(
+            `/api/tenants/${encodeURIComponent(currentTenantId)}/decisions/${encodeURIComponent(decisionId)}/decide`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action }),
+            },
+          );
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'فشل تحديث القرار');
+
+          const listRes = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/decisions`);
+          const listJson = await listRes.json();
+          renderQueue(listJson.decisions);
+        } catch (err) {
+          showError(err.message);
+        }
+      };
+
+      async function bulkDecide(action) {
+        if (!currentTenantId) return;
+        showError('');
+        const periodSelect = document.getElementById('bulk-period-select');
+        const period = periodSelect.value === '' ? undefined : parseInt(periodSelect.value, 10);
+        try {
+          const res = await fetch(
+            `/api/tenants/${encodeURIComponent(currentTenantId)}/decisions/bulk-decide`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action, period }),
+            },
+          );
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'فشل الاعتماد الجماعي');
+          showError(`تم ${action === 'approve' ? 'اعتماد' : 'رفض'} ${data.updated_count} قرار(ات)`);
+          const listRes = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/decisions`);
+          const listJson = await listRes.json();
+          renderQueue(listJson.decisions);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      document.getElementById('btn-bulk-approve').addEventListener('click', () => bulkDecide('approve'));
+      document.getElementById('btn-bulk-reject').addEventListener('click', () => bulkDecide('reject'));
+
+      function populatePeriodSelect(activities) {
+        const select = document.getElementById('bulk-period-select');
+        const keys = Object.keys(activities || {});
+        if (keys.length === 0) return;
+        const periods = activities[keys[0]].length;
+        // Clear existing options except first two
+        while (select.options.length > 2) {
+          select.remove(2);
+        }
+        for (let t = 1; t < periods; t++) {
+          const opt = document.createElement('option');
+          opt.value = String(t);
+          opt.textContent = `الفترة ${t}`;
+          select.appendChild(opt);
+        }
+      }
+
+      document.getElementById('btn-fill-sample').addEventListener('click', () => {
+        document.getElementById('tenant-name').value = 'متجر الوادي الأخضر';
+        document.getElementById('problem-desc').value =
+          'لدينا متجر تجزئة يبيع منتج زيت الزيتون بسعر 200 جنيه وتكلفة شراء 120 جنيه. المخزون الحالي 15 وحدة، ورأس المال المتاح 3000 جنيه.';
+        document.getElementById('constraints-text').value =
+          'أفق التخطيط 3 أيام. الحد الأقصى للتوصيل اليومي 25 وحدة، وأقصى طلب يومي متوقع 30 وحدة. الحد الأدنى لطلب الشراء من المورد 10 وحدات ويصل في اليوم التالي.';
+      });
+
+      document.getElementById('btn-solve').addEventListener('click', async () => {
+        showError('');
+        const problemDescription = document.getElementById('problem-desc').value.trim();
+        const constraintsText = document.getElementById('constraints-text').value.trim();
+        const tenantName = document.getElementById('tenant-name').value.trim() || undefined;
+        if (!problemDescription || !constraintsText) {
+          showError('يرجى كتابة وصف المشكلة والقيود أولاً.');
+          return;
+        }
+
+        const btn = document.getElementById('btn-solve');
+        btn.disabled = true;
+        btn.textContent = 'جاري التحويل والحل...';
+
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          const key = getSessionLlmKey();
+          if (key) headers['x-llm-api-key'] = key;
+
+          const res = await fetch('/api/demo/chat-onboard', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ problemDescription, constraintsText, tenantName }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'فشل التنفيذ');
+
+          currentTenantId = data.tenant.id;
+          document.getElementById('results-section').classList.remove('hidden');
+          document.getElementById('metric-objective').textContent = String(data.run.objective_value);
+          document.getElementById('metric-audit').textContent = data.audit_passed
+            ? 'Audit Passed ✓'
+            : 'Audit Failed';
+          renderSchedule(data.run.solution_json.activities);
+          renderBottlenecks(data.bottlenecks);
+          renderTrajectory(data.resource_trajectory);
+          document.getElementById('explanation-box').textContent = data.explanation;
+          document.getElementById('graph-json-box').textContent = JSON.stringify(data.graph, null, 2);
+          renderQueue(data.proposals);
+          populatePeriodSelect(data.run.solution_json.activities);
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'تحويل لرياضيات وحلّ بالمحرك الحتمي';
+        }
+      });
+
+      document.getElementById('btn-ask').addEventListener('click', async () => {
+        if (!currentTenantId) return;
+        showError('');
+        const question = document.getElementById('ask-input').value.trim();
+        if (!question) return;
+
+        const btn = document.getElementById('btn-ask');
+        btn.disabled = true;
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          const key = getSessionLlmKey();
+          if (key) headers['x-llm-api-key'] = key;
+
+          const res = await fetch(`/api/tenants/${encodeURIComponent(currentTenantId)}/ask`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ question }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'فشل الاستعلام');
+
+          const box = document.getElementById('ask-answer');
+          box.classList.remove('hidden');
+          box.textContent = data.answer;
+
+          if (data.mode === 'mutate' && data.run) {
+            document.getElementById('metric-objective').textContent = String(data.run.objective_value);
+            renderSchedule(data.run.solution_json.activities);
+            renderBottlenecks(data.bottlenecks);
+            renderTrajectory(data.resource_trajectory);
+            document.getElementById('graph-json-box').textContent = JSON.stringify(data.graph, null, 2);
+            renderQueue(data.proposals);
+            populatePeriodSelect(data.run.solution_json.activities);
+          }
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      loadStatus();
+    </script>
+  </body>
+</html>

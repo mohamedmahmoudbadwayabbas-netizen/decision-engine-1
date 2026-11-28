@@ -1,0 +1,1 @@
+ENV: Windows. Always use cmd /c for all shell executions to ensure proper termination. Never invoke powershell.exe.
