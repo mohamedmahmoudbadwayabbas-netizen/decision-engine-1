@@ -33,7 +33,7 @@ import {
 } from './schema.js';
 import { semanticIssues } from './semantics.js';
 import { diagnoseInfeasibility, refineBottlenecksWithShadowPrices } from './sensitivity.js';
-import { simulateWhatIf } from './simulator.js';
+import { ScenarioPatchSchema, runWhatIfSimulation, simulateWhatIf } from './simulator.js';
 
 class HttpError extends Error {
   constructor(
@@ -65,6 +65,11 @@ const CreateTenantBodySchema = z.object({
 const MutateGraphBodySchema = z.object({
   mutations: GraphMutationsArraySchema.optional(),
   intent: z.string().min(1).optional(),
+});
+
+const SimulateWhatIfBodySchema = z.object({
+  patch: ScenarioPatchSchema,
+  snapshot: StateSnapshotSchema.optional(),
 });
 
 const WhatIfBodySchema = z.object({
@@ -640,6 +645,45 @@ export function createDecisionEngineServer(
           proposals: queued,
           explanation,
         });
+        return;
+      }
+
+      // POST /api/tenants/:tenantId/simulate-what-if
+      const simWhatIfMatch = path.match(/^\/api\/tenants\/([^/]+)\/simulate-what-if$/);
+      if (method === 'POST' && simWhatIfMatch) {
+        const tenantId = decodeURIComponent(simWhatIfMatch[1]);
+        const active = await repo.getActiveGraph(tenantId);
+        if (!active) {
+          throw new HttpError(404, `Active graph not found for tenant "${tenantId}"`);
+        }
+
+        const body = SimulateWhatIfBodySchema.parse(await readJsonBody(req));
+        const baseGraph = body.snapshot
+          ? applyStateSnapshot(active.graph_json, body.snapshot)
+          : active.graph_json;
+
+        const { solveResult: baselineSolution } = await solveAuditAndRefine(baseGraph);
+        const result = await runWhatIfSimulation(
+          baseGraph,
+          baselineSolution,
+          body.patch,
+          async (candidateGraph) => {
+            try {
+              const { solveResult } = await solveAuditAndRefine(candidateGraph);
+              return solveResult;
+            } catch (err) {
+              if (err instanceof SolverStatusError && err.status === 'infeasible') {
+                return {
+                  status: 'infeasible',
+                  conflicts: await diagnoseInfeasibility(err.graph),
+                };
+              }
+              throw err;
+            }
+          },
+        );
+
+        sendJson(res, 200, result);
         return;
       }
 
