@@ -76,11 +76,13 @@ export async function fetchNibrasStoreData(
 ): Promise<NibrasStoreData> {
   const baseUrl = config.url.replace(/\/+$/, '');
   const fetchImpl = config.fetchFn ?? fetch;
-  const headers = {
+  const headers: Record<string, string> = {
     apikey: config.serviceRoleKey,
-    Authorization: `Bearer ${config.serviceRoleKey}`,
-    'Content-Type': 'application/json',
+    "Content-Type": "application/json",
   };
+  if (!config.serviceRoleKey.startsWith("sb_secret_")) {
+    headers.Authorization = `Bearer ${config.serviceRoleKey}`;
+  }
 
   const [prodRes, orderRes] = await Promise.all([
     fetchImpl(`${baseUrl}/rest/v1/products?select=*`, { headers }),
@@ -345,13 +347,12 @@ export async function syncAndSolveNibras(
     bottlenecks,
     { runId },
   );
-  const explanation = await explainRunResults(
-    effectiveGraph,
-    solveResult,
-    bottlenecks,
-    proposals,
-    llm,
-  );
+  let explanation: string;
+  try {
+    explanation = await explainRunResults(effectiveGraph, solveResult, bottlenecks, proposals, llm);
+  } catch {
+    explanation = await explainRunResults(effectiveGraph, solveResult, bottlenecks, proposals, undefined);
+  }
   const durationMs = performance.now() - startMs;
 
   const run = await repo.saveSolverRun({
